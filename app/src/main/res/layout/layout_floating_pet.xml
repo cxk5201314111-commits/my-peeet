@@ -17,7 +17,7 @@
         android:ellipsize="end"
         android:gravity="center"
         android:maxLines="3"
-        android:maxWidth="188dp"
+        android:maxWidth="196dp"
         android:textColor="@color/text_primary"
         android:textSize="12sp"
         android:visibility="gone" />
@@ -29,5 +29,18 @@
         android:contentDescription="@string/app_name"
         android:scaleType="fitCenter"
         android:src="@drawable/pet_base" />
+
+    <TextView
+        android:id="@+id/tvTimerBadge"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:background="@drawable/bg_timer_badge"
+        android:elevation="3dp"
+        android:text="⏱ 25:00"
+        android:textColor="@android:color/white"
+        android:textSize="11sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
 
 </LinearLayout>

@@ -6,12 +6,12 @@
     android:layout_height="match_parent"
     android:clickable="true"
     android:focusable="true"
-    android:padding="16dp">
+    android:padding="14dp">
 
     <com.google.android.material.card.MaterialCardView
         android:id="@+id/chatDialogCard"
         android:layout_width="match_parent"
-        android:layout_height="520dp"
+        android:layout_height="560dp"
         android:layout_gravity="center"
         android:clickable="true"
         android:focusable="true"
@@ -35,8 +35,8 @@
                 android:orientation="horizontal">
 
                 <ImageView
-                    android:layout_width="36dp"
-                    android:layout_height="36dp"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
                     android:contentDescription="@string/app_name"
                     android:scaleType="fitCenter"
                     android:src="@drawable/pet_base" />
@@ -56,13 +56,21 @@
                         android:textSize="15sp"
                         android:textStyle="bold" />
 
+                    <!-- Quick API Profile Switcher Dropdown Pill -->
                     <TextView
-                        android:id="@+id/tvModelBadge"
+                        android:id="@+id/tvProfileDropdown"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="deepseek-chat"
+                        android:layout_marginTop="2dp"
+                        android:background="@drawable/bg_status_pill"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:paddingHorizontal="8dp"
+                        android:paddingVertical="2dp"
+                        android:text="切换档案 ▾"
                         android:textColor="@color/brand_primary_dark"
-                        android:textSize="11sp" />
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
 
                 <com.google.android.material.button.MaterialButton
@@ -98,7 +106,7 @@
                 android:layout_weight="1"
                 android:gravity="center"
                 android:padding="20dp"
-                android:text="嗨！我是你的桌面星宠团子✨\n有什么想问的直接发给我吧（自动携带最近 6 轮上下文）"
+                android:text="嗨！我是你的桌面星宠团子✨\n支持文字提问、相册选图和截屏框选解题\n（顶部可随时一键切换 API 档案）"
                 android:textColor="@color/text_hint"
                 android:textSize="13sp" />
 
@@ -112,6 +120,46 @@
                 android:paddingBottom="6dp"
                 android:visibility="gone" />
 
+            <!-- Pending attached image preview strip -->
+            <LinearLayout
+                android:id="@+id/layoutPendingImage"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:background="@color/bg_soft_cream"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:padding="6dp"
+                android:visibility="gone">
+
+                <ImageView
+                    android:id="@+id/ivPendingPreview"
+                    android:layout_width="44dp"
+                    android:layout_height="44dp"
+                    android:contentDescription="待发送图片"
+                    android:scaleType="centerCrop" />
+
+                <TextView
+                    android:id="@+id/tvPendingImageHint"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:text="已选图片 · 发送时自动路由至看图档案"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnRemovePendingImage"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:minWidth="0dp"
+                    android:text="移除"
+                    android:textColor="@color/text_error"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
             <!-- Input row -->
             <LinearLayout
                 android:layout_width="match_parent"
@@ -120,13 +168,25 @@
                 android:gravity="bottom"
                 android:orientation="horizontal">
 
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnPickImage"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="52dp"
+                    android:layout_marginEnd="6dp"
+                    android:minWidth="52dp"
+                    android:paddingHorizontal="10dp"
+                    android:text="选图"
+                    android:textSize="13sp"
+                    app:cornerRadius="14dp" />
+
                 <com.google.android.material.textfield.TextInputLayout
                     style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:layout_marginEnd="8dp"
+                    android:layout_marginEnd="6dp"
                     android:layout_weight="1"
-                    android:hint="发消息给星宠..."
+                    android:hint="发消息或选图提问..."
                     app:boxCornerRadiusBottomEnd="14dp"
                     app:boxCornerRadiusBottomStart="14dp"
                     app:boxCornerRadiusTopEnd="14dp"
@@ -144,7 +204,8 @@
                     android:id="@+id/btnSendChat"
                     android:layout_width="wrap_content"
                     android:layout_height="52dp"
-                    android:minWidth="68dp"
+                    android:minWidth="62dp"
+                    android:paddingHorizontal="12dp"
                     android:text="发送"
                     android:textStyle="bold"
                     app:cornerRadius="14dp" />

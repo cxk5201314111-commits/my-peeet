@@ -9,27 +9,50 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.LayoutInflater
 import android.view.View
+import android.widget.CompoundButton
+import android.widget.SeekBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.tabs.TabLayout
 import com.starpet.floating.databinding.ActivityMainBinding
+import com.starpet.floating.databinding.DialogApiProfileEditBinding
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        const val EXTRA_OPEN_TAB = "extra_open_tab"
+        const val TAB_CONSOLE = 0
+        const val TAB_PROFILES = 1
+        const val TAB_COLLECTIONS = 2
+        const val TAB_TUTORIAL = 3
+    }
+
     private lateinit var binding: ActivityMainBinding
+    private lateinit var profileAdapter: ApiProfileAdapter
+    private lateinit var favoriteAdapter: FavoriteAdapter
     private lateinit var memoAdapter: MemoAdapter
-    private var selectedPreset: AiPreset = AiPreset.DEEPSEEK_CHAT
-    private var suppressPresetListener = false
-    private var suppressSwitchListener = false
+
+    private var suppressCompanionSwitch = false
+    private var suppressAppearanceListeners = false
     private var pendingSummonAfterNotificationPermission = false
+    private var currentFavoriteQuery = ""
 
     private val requestNotificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -43,6 +66,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val exportMarkdownLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri ->
+        if (uri != null) {
+            writeFavoritesExport(uri, asMarkdown = true)
+        }
+    }
+
+    private val exportPlainTextLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) {
+            writeFavoritesExport(uri, asMarkdown = false)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -51,55 +90,319 @@ class MainActivity : AppCompatActivity() {
         val savedCompanion = PetRepository.loadCompanionWorkMode(this)
         PetStateManager.setCompanionWorkMode(savedCompanion)
 
-        setupPetControls()
-        setupAiConfigSection()
-        setupMemoSection()
-        setupWordBankSection()
+        setupTabs()
+        setupConsoleTab()
+        setupProfilesTab()
+        setupCollectionsTab()
+        setupTutorialTab()
         observeFlows()
+
+        handleOpenTabIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOpenTabIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
+        refreshPermissionLights()
+        refreshGestureSummary()
+        refreshAppearanceUiFromRepo()
+        refreshProfiles()
+        refreshFavorites()
         refreshMemos()
     }
 
-    private fun setupPetControls() {
-        binding.btnSummonPet.setOnClickListener {
-            summonPetWithChecks()
+    private fun handleOpenTabIntent(intent: Intent?) {
+        val targetTab = intent?.getIntExtra(EXTRA_OPEN_TAB, -1) ?: -1
+        if (targetTab in TAB_CONSOLE..TAB_TUTORIAL) {
+            binding.mainTabLayout.getTabAt(targetTab)?.select()
+            intent?.removeExtra(EXTRA_OPEN_TAB)
         }
+    }
 
-        binding.btnRecallPet.setOnClickListener {
+    // ==================== Tabs ====================
+
+    private fun setupTabs() {
+        showTab(TAB_CONSOLE)
+        binding.mainTabLayout.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+            override fun onTabSelected(tab: TabLayout.Tab?) {
+                showTab(tab?.position ?: TAB_CONSOLE)
+            }
+
+            override fun onTabUnselected(tab: TabLayout.Tab?) = Unit
+            override fun onTabReselected(tab: TabLayout.Tab?) = Unit
+        })
+    }
+
+    private fun showTab(index: Int) {
+        binding.tabConsole.root.visibility = if (index == TAB_CONSOLE) View.VISIBLE else View.GONE
+        binding.tabProfiles.root.visibility = if (index == TAB_PROFILES) View.VISIBLE else View.GONE
+        binding.tabCollections.root.visibility = if (index == TAB_COLLECTIONS) View.VISIBLE else View.GONE
+        binding.tabTutorial.root.visibility = if (index == TAB_TUTORIAL) View.VISIBLE else View.GONE
+    }
+
+    // ==================== Tab 1: Console ====================
+
+    private fun setupConsoleTab() {
+        val ui = binding.tabConsole
+
+        ui.btnSummonPet.setOnClickListener { summonPetWithChecks() }
+
+        ui.btnRecallPet.setOnClickListener {
             stopService(Intent(this, PetService::class.java))
             Toast.makeText(this, "星宠已收回休息啦", Toast.LENGTH_SHORT).show()
         }
 
-        binding.switchCompanionWork.setOnCheckedChangeListener { _, isChecked ->
-            if (suppressSwitchListener) return@setOnCheckedChangeListener
+        ui.btnOpenFocusTimer.setOnClickListener {
+            startActivity(Intent(this, FocusTimerDialogActivity::class.java))
+        }
+
+        ui.btnOpenAiChatQuick.setOnClickListener {
+            startActivity(Intent(this, AiChatPopupActivity::class.java))
+        }
+
+        ui.switchCompanionWork.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressCompanionSwitch) return@setOnCheckedChangeListener
             PetRepository.saveCompanionWorkMode(this, isChecked)
             PetStateManager.setCompanionWorkMode(isChecked)
-            val msg = if (isChecked) {
-                "陪伴工作模式已开启，星宠陪你一起加油！"
-            } else {
-                "陪伴工作模式已关闭，星宠恢复自由溜达"
-            }
             if (PetStateManager.isPetRunning.value) {
                 PetStateManager.showBubble(
                     if (isChecked) "戴好耳机，陪你一起专注！" else "下班啦~ 伸个懒腰溜达一下",
-                    2500L
+                    2400L
                 )
             }
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                if (isChecked) "陪伴工作模式已开启" else "陪伴工作模式已关闭",
+                Toast.LENGTH_SHORT
+            ).show()
         }
-    }
 
-    private fun summonPetWithChecks() {
-        if (!Settings.canDrawOverlays(this)) {
-            Toast.makeText(this, "请先开启“悬浮窗（显示在其他应用上层）”权限", Toast.LENGTH_LONG).show()
+        // Permission buttons
+        ui.btnGrantOverlayPerm.setOnClickListener {
             val intent = Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:$packageName")
             )
             startActivity(intent)
+        }
+
+        ui.btnGrantAccessibilityPerm.setOnClickListener {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                Toast.makeText(
+                    this,
+                    "当前系统低于 Android 11，请直接在 AI 对话窗使用「选图」按钮",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@setOnClickListener
+            }
+            Toast.makeText(
+                this,
+                "请在「已下载的应用」中开启「星宠桌宠截屏助手」（Android 13+ 开关变灰请先在应用信息里允许受限制的设置）",
+                Toast.LENGTH_LONG
+            ).show()
+            try {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            } catch (_: Exception) {
+                Toast.makeText(this, "无法直接跳转，请手动进入系统设置 → 无障碍", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        ui.btnOpenAppDetailsHint.setOnClickListener {
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            } catch (_: Exception) {
+            }
+        }
+
+        // Appearance sliders & switches
+        val onSliderChange = object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (suppressAppearanceListeners) return
+                saveAppearanceFromConsoleUi()
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+        }
+
+        ui.seekPetScale.setOnSeekBarChangeListener(onSliderChange)
+        ui.seekBaseAlpha.setOnSeekBarChangeListener(onSliderChange)
+        ui.seekIdleDelay.setOnSeekBarChangeListener(onSliderChange)
+        ui.seekIdleAlpha.setOnSeekBarChangeListener(onSliderChange)
+        ui.seekLowBatteryThreshold.setOnSeekBarChangeListener(onSliderChange)
+
+        val onSwitchChange = CompoundButton.OnCheckedChangeListener { _, _ ->
+            if (!suppressAppearanceListeners) {
+                saveAppearanceFromConsoleUi()
+            }
+        }
+        ui.switchIdleFade.setOnCheckedChangeListener(onSwitchChange)
+        ui.switchWakeOnlyFirstTap.setOnCheckedChangeListener(onSwitchChange)
+        ui.switchPositionLocked.setOnCheckedChangeListener(onSwitchChange)
+        ui.switchEdgeHalfHide.setOnCheckedChangeListener(onSwitchChange)
+        ui.switchAutoHideLandscape.setOnCheckedChangeListener(onSwitchChange)
+        ui.switchLowBatteryAlert.setOnCheckedChangeListener(onSwitchChange)
+
+        // Gesture settings entry
+        ui.btnOpenGestureSettings.setOnClickListener {
+            startActivity(Intent(this, GestureSettingsActivity::class.java))
+        }
+
+        // Quick prompts save
+        ui.btnSaveQuickPrompts.setOnClickListener {
+            saveAppearanceFromConsoleUi()
+            Toast.makeText(this, "剪贴板快译与截屏解题提示词已保存", Toast.LENGTH_SHORT).show()
+        }
+
+        refreshAppearanceUiFromRepo()
+        refreshPermissionLights()
+        refreshGestureSummary()
+    }
+
+    private fun refreshAppearanceUiFromRepo() {
+        val ui = binding.tabConsole
+        val cfg = PetRepository.loadAppearanceConfig(this)
+        suppressAppearanceListeners = true
+
+        ui.seekPetScale.progress = (cfg.petScalePercent - 30).coerceIn(0, 170)
+        ui.tvScaleValue.text = "${cfg.petScalePercent}%"
+
+        ui.seekBaseAlpha.progress = (cfg.baseAlphaPercent - 40).coerceIn(0, 60)
+        ui.tvBaseAlphaValue.text = "${cfg.baseAlphaPercent}%"
+
+        ui.switchIdleFade.isChecked = cfg.idleFadeEnabled
+        ui.layoutIdleFadeDetails.visibility = if (cfg.idleFadeEnabled) View.VISIBLE else View.GONE
+        ui.seekIdleDelay.progress = (cfg.idleFadeDelaySec - 5).coerceIn(0, 115)
+        ui.tvIdleDelayValue.text = "${cfg.idleFadeDelaySec} 秒"
+        ui.seekIdleAlpha.progress = (cfg.idleFadeAlphaPercent - 15).coerceIn(0, 65)
+        ui.tvIdleAlphaValue.text = "${cfg.idleFadeAlphaPercent}%"
+        ui.switchWakeOnlyFirstTap.isChecked = cfg.wakeOnlyOnFirstTapWhenFaded
+        ui.tvWakeFirstTapDesc.text = if (cfg.wakeOnlyOnFirstTapWhenFaded) {
+            "当前：首次单击仅恢复亮度（关闭则同时执行单击动作）"
+        } else {
+            "当前：首次单击恢复亮度并同时执行单击动作"
+        }
+
+        ui.switchPositionLocked.isChecked = cfg.positionLocked
+        ui.switchEdgeHalfHide.isChecked = cfg.edgeHalfHideEnabled
+        ui.switchAutoHideLandscape.isChecked = cfg.autoHideLandscape
+        ui.switchLowBatteryAlert.isChecked = cfg.lowBatteryAlertEnabled
+        ui.seekLowBatteryThreshold.progress = (cfg.lowBatteryThreshold - 5).coerceIn(0, 45)
+        ui.seekLowBatteryThreshold.visibility = if (cfg.lowBatteryAlertEnabled) View.VISIBLE else View.GONE
+        ui.tvLowBatteryValue.text = "电量低于 ${cfg.lowBatteryThreshold}% 时提醒充电（同一周期不刷屏）"
+
+        if (!ui.etClipboardPrompt.hasFocus()) {
+            ui.etClipboardPrompt.setText(cfg.clipboardPrompt)
+        }
+        if (!ui.etSolvePrompt.hasFocus()) {
+            ui.etSolvePrompt.setText(cfg.solvePrompt)
+        }
+
+        suppressAppearanceListeners = false
+    }
+
+    private fun saveAppearanceFromConsoleUi() {
+        val ui = binding.tabConsole
+        val scalePct = (ui.seekPetScale.progress + 30).coerceIn(30, 200)
+        val baseAlphaPct = (ui.seekBaseAlpha.progress + 40).coerceIn(40, 100)
+        val idleFade = ui.switchIdleFade.isChecked
+        val idleDelaySec = (ui.seekIdleDelay.progress + 5).coerceIn(5, 120)
+        val idleAlphaPct = (ui.seekIdleAlpha.progress + 15).coerceIn(15, 80)
+        val wakeOnly = ui.switchWakeOnlyFirstTap.isChecked
+        val lowBatEnabled = ui.switchLowBatteryAlert.isChecked
+        val lowBatThreshold = (ui.seekLowBatteryThreshold.progress + 5).coerceIn(5, 50)
+
+        ui.tvScaleValue.text = "$scalePct%"
+        ui.tvBaseAlphaValue.text = "$baseAlphaPct%"
+        ui.layoutIdleFadeDetails.visibility = if (idleFade) View.VISIBLE else View.GONE
+        ui.tvIdleDelayValue.text = "$idleDelaySec 秒"
+        ui.tvIdleAlphaValue.text = "$idleAlphaPct%"
+        ui.tvWakeFirstTapDesc.text = if (wakeOnly) {
+            "当前：首次单击仅恢复亮度（关闭则同时执行单击动作）"
+        } else {
+            "当前：首次单击恢复亮度并同时执行单击动作"
+        }
+        ui.seekLowBatteryThreshold.visibility = if (lowBatEnabled) View.VISIBLE else View.GONE
+        ui.tvLowBatteryValue.text = "电量低于 $lowBatThreshold% 时提醒充电（同一周期不刷屏）"
+
+        val current = PetRepository.loadAppearanceConfig(this)
+        val updated = current.copy(
+            petScalePercent = scalePct,
+            baseAlphaPercent = baseAlphaPct,
+            idleFadeEnabled = idleFade,
+            idleFadeDelaySec = idleDelaySec,
+            idleFadeAlphaPercent = idleAlphaPct,
+            wakeOnlyOnFirstTapWhenFaded = wakeOnly,
+            positionLocked = ui.switchPositionLocked.isChecked,
+            edgeHalfHideEnabled = ui.switchEdgeHalfHide.isChecked,
+            autoHideLandscape = ui.switchAutoHideLandscape.isChecked,
+            lowBatteryAlertEnabled = lowBatEnabled,
+            lowBatteryThreshold = lowBatThreshold,
+            clipboardPrompt = ui.etClipboardPrompt.text?.toString().orEmpty().trim()
+                .ifBlank { PetRepository.DEFAULT_CLIPBOARD_PROMPT },
+            solvePrompt = ui.etSolvePrompt.text?.toString().orEmpty().trim()
+                .ifBlank { PetRepository.DEFAULT_SOLVE_PROMPT }
+        )
+        PetRepository.saveAppearanceConfig(this, updated)
+    }
+
+    private fun refreshPermissionLights() {
+        val ui = binding.tabConsole
+        val overlayOk = Settings.canDrawOverlays(this)
+        ui.dotOverlayPerm.setBackgroundResource(
+            if (overlayOk) R.drawable.bg_status_dot_on else R.drawable.bg_status_dot_off
+        )
+        ui.tvOverlayPermStatus.text = if (overlayOk) "已开启 · 可正常召唤悬浮星宠" else "未开启 · 点击右侧前往授权"
+        ui.btnGrantOverlayPerm.text = if (overlayOk) "已开启" else "去开启"
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            ui.dotAccessibilityPerm.setBackgroundResource(R.drawable.bg_status_dot_off)
+            ui.tvAccessibilityPermStatus.text = "系统低于 Android 11，请改用 AI 对话窗内的「选图」"
+            ui.btnGrantAccessibilityPerm.text = "说明"
+            ui.btnOpenAppDetailsHint.visibility = View.GONE
+        } else {
+            val accOk = PetAccessibilityService.isServiceEnabled(this)
+            ui.dotAccessibilityPerm.setBackgroundResource(
+                if (accOk) R.drawable.bg_status_dot_on else R.drawable.bg_status_dot_off
+            )
+            ui.tvAccessibilityPermStatus.text = if (accOk) {
+                "已开启 · 支持免弹窗截屏框选解题"
+            } else {
+                "未开启 · 开启后可一键截屏框选解题"
+            }
+            ui.btnGrantAccessibilityPerm.text = if (accOk) "已开启" else "去开启"
+            ui.btnOpenAppDetailsHint.visibility = if (accOk) View.GONE else View.VISIBLE
+        }
+    }
+
+    private fun refreshGestureSummary() {
+        val g = PetRepository.loadGestureConfig(this)
+        binding.tabConsole.tvGestureSummary.text =
+            "单击：${g.singleTap.label}\n" +
+                "双击：${g.doubleTap.label}\n" +
+                "三击：${g.tripleTap.label}\n" +
+                "长按：${g.longPress.label}"
+    }
+
+    private fun summonPetWithChecks() {
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "请先开启“悬浮窗（显示在其他应用上层）”权限", Toast.LENGTH_LONG).show()
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+            )
             return
         }
 
@@ -124,97 +427,254 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, "星宠已召唤到桌面 ✨", Toast.LENGTH_SHORT).show()
     }
 
-    private fun setupAiConfigSection() {
-        val config = PetRepository.loadAiConfig(this)
-        selectedPreset = config.preset
-        suppressPresetListener = true
-        when (config.preset) {
-            AiPreset.DEEPSEEK_CHAT -> binding.chipDeepSeekChat.isChecked = true
-            AiPreset.DEEPSEEK_REASONER -> binding.chipDeepSeekReasoner.isChecked = true
-            AiPreset.HUNYUAN_FLASH -> binding.chipHunyuanFlash.isChecked = true
-            AiPreset.CUSTOM -> binding.chipCustom.isChecked = true
+    // ==================== Tab 2: API Profiles ====================
+
+    private fun setupProfilesTab() {
+        val ui = binding.tabProfiles
+
+        ui.chipTplDeepSeekChat.setOnClickListener {
+            showEditProfileDialog(existing = null, template = ApiTemplate.DEEPSEEK_CHAT)
         }
-        suppressPresetListener = false
-
-        binding.etApiKey.setText(config.apiKey)
-        binding.etBaseUrl.setText(config.baseUrl)
-        binding.etModel.setText(config.model)
-        binding.etSystemPrompt.setText(config.systemPrompt)
-
-        binding.chipGroupPresets.setOnCheckedStateChangeListener { _, checkedIds ->
-            if (suppressPresetListener || checkedIds.isEmpty()) return@setOnCheckedStateChangeListener
-            val preset = when (checkedIds.first()) {
-                R.id.chipDeepSeekChat -> AiPreset.DEEPSEEK_CHAT
-                R.id.chipDeepSeekReasoner -> AiPreset.DEEPSEEK_REASONER
-                R.id.chipHunyuanFlash -> AiPreset.HUNYUAN_FLASH
-                else -> AiPreset.CUSTOM
-            }
-            selectedPreset = preset
-            if (preset != AiPreset.CUSTOM) {
-                binding.etBaseUrl.setText(preset.defaultUrl)
-                binding.etModel.setText(preset.defaultModel)
-            }
+        ui.chipTplDeepSeekReasoner.setOnClickListener {
+            showEditProfileDialog(existing = null, template = ApiTemplate.DEEPSEEK_REASONER)
+        }
+        ui.chipTplHunyuanFlash.setOnClickListener {
+            showEditProfileDialog(existing = null, template = ApiTemplate.HUNYUAN_FLASH)
+        }
+        ui.chipTplZhipuFlash.setOnClickListener {
+            showEditProfileDialog(existing = null, template = ApiTemplate.ZHIPU_FLASH)
+        }
+        ui.chipTplGoogleAiStudio.setOnClickListener {
+            showEditProfileDialog(existing = null, template = ApiTemplate.GOOGLE_AI_STUDIO)
+        }
+        ui.chipTplCustom.setOnClickListener {
+            showEditProfileDialog(existing = null, template = ApiTemplate.CUSTOM)
         }
 
-        binding.btnSaveAiConfig.setOnClickListener {
-            val current = readAiConfigFromInputs()
-            PetRepository.saveAiConfig(this, current)
-            Toast.makeText(this, "AI 接口配置已保存", Toast.LENGTH_SHORT).show()
-        }
-
-        binding.btnResetPrompt.setOnClickListener {
-            binding.etSystemPrompt.setText(PetRepository.DEFAULT_SYSTEM_PROMPT)
-            Toast.makeText(this, "已恢复默认星宠人设，别忘了保存配置", Toast.LENGTH_SHORT).show()
-        }
-
-        binding.btnTestConnection.setOnClickListener {
-            val current = readAiConfigFromInputs()
-            PetRepository.saveAiConfig(this, current)
-            if (current.apiKey.isBlank()) {
-                Toast.makeText(this, "请先填写 API Key 再测试连接", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-
-            binding.btnTestConnection.isEnabled = false
-            binding.btnTestConnection.text = "测试中..."
-            lifecycleScope.launch {
-                val result = AiClient.testConnection(current)
-                binding.btnTestConnection.isEnabled = true
-                binding.btnTestConnection.text = "测试连接"
-                when (result) {
-                    is AiResult.Success -> {
-                        val preview = result.reply.replace("\n", " ").take(42)
-                        Toast.makeText(
-                            this@MainActivity,
-                            "连接成功（HTTP ${result.httpCode}）：$preview",
-                            Toast.LENGTH_LONG
-                        ).show()
+        profileAdapter = ApiProfileAdapter(
+            onEdit = { profile -> showEditProfileDialog(existing = profile, template = null) },
+            onDuplicate = { profile ->
+                PetRepository.duplicateApiProfile(this, profile.id)
+                refreshProfiles()
+                Toast.makeText(this, "已复制档案：${profile.name}", Toast.LENGTH_SHORT).show()
+            },
+            onDelete = { profile ->
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("删除接口档案")
+                    .setMessage("确定删除「${profile.name}」吗？")
+                    .setPositiveButton("删除") { _, _ ->
+                        PetRepository.deleteApiProfile(this, profile.id)
+                        refreshProfiles()
+                        Toast.makeText(this, "已删除档案", Toast.LENGTH_SHORT).show()
                     }
+                    .setNegativeButton("取消", null)
+                    .show()
+            },
+            onSetChatDefault = { profile ->
+                PetRepository.setDefaultChatProfileId(this, profile.id)
+                refreshProfiles()
+                Toast.makeText(this, "已将「${profile.name}」设为日常默认档案", Toast.LENGTH_SHORT).show()
+            },
+            onSetVisionDefault = { profile ->
+                if (!profile.supportsVision) {
+                    Toast.makeText(
+                        this,
+                        "该档案未勾选「支持看图」，请先点编辑开启多模态开关再设为看图默认",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@ApiProfileAdapter
+                }
+                PetRepository.setDefaultVisionProfileId(this, profile.id)
+                refreshProfiles()
+                Toast.makeText(this, "已将「${profile.name}」设为截屏/看图解题默认档案", Toast.LENGTH_SHORT).show()
+            },
+            onTest = { profile ->
+                runProfileConnectionTest(profile)
+            }
+        )
 
-                    is AiResult.Error -> {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "连接失败：${result.message}",
-                            Toast.LENGTH_LONG
-                        ).show()
+        ui.rvApiProfiles.layoutManager = LinearLayoutManager(this)
+        ui.rvApiProfiles.adapter = profileAdapter
+        refreshProfiles()
+    }
+
+    private fun refreshProfiles() {
+        val ui = binding.tabProfiles
+        val profiles = PetRepository.getApiProfiles(this)
+        val chatDefault = PetRepository.getDefaultChatProfile(this)
+        val visionDefault = PetRepository.getDefaultVisionProfile(this)
+
+        ui.tvChatRouteSummary.text = if (chatDefault != null) {
+            val keyHint = if (chatDefault.apiKey.isBlank()) "（未填 Key）" else ""
+            "日常文字聊天：${chatDefault.name} · ${chatDefault.model}$keyHint"
+        } else {
+            "日常文字聊天：尚未配置档案"
+        }
+
+        ui.tvVisionRouteSummary.text = if (visionDefault != null) {
+            val keyHint = if (visionDefault.apiKey.isBlank()) "（未填 Key）" else ""
+            "截屏/看图解题：${visionDefault.name} · ${visionDefault.model}$keyHint"
+        } else {
+            "截屏/看图解题：未指定（请勾选支持看图的档案并点「设为看图」，避免发图给纯文本模型报错 400）"
+        }
+
+        ui.tvProfilesCountHeader.text = "已保存接口档案（${profiles.size}）"
+        ui.tvProfilesEmpty.visibility = if (profiles.isEmpty()) View.VISIBLE else View.GONE
+        ui.rvApiProfiles.visibility = if (profiles.isEmpty()) View.GONE else View.VISIBLE
+
+        profileAdapter.submitData(
+            profiles = profiles,
+            chatDefaultId = chatDefault?.id,
+            visionDefaultId = visionDefault?.id
+        )
+    }
+
+    private fun showEditProfileDialog(existing: ApiProfile?, template: ApiTemplate?) {
+        val dialogBinding = DialogApiProfileEditBinding.inflate(LayoutInflater.from(this))
+        val isNew = existing == null
+
+        if (existing != null) {
+            dialogBinding.etEditProfileName.setText(existing.name)
+            dialogBinding.etEditApiKey.setText(existing.apiKey)
+            dialogBinding.etEditBaseUrl.setText(existing.baseUrl)
+            dialogBinding.etEditModel.setText(existing.model)
+            dialogBinding.etEditSystemPrompt.setText(existing.systemPrompt)
+            dialogBinding.switchEditSupportsVision.isChecked = existing.supportsVision
+        } else if (template != null) {
+            dialogBinding.etEditProfileName.setText(template.defaultName)
+            dialogBinding.etEditBaseUrl.setText(template.defaultUrl)
+            dialogBinding.etEditModel.setText(template.defaultModel)
+            dialogBinding.etEditSystemPrompt.setText(PetRepository.DEFAULT_SYSTEM_PROMPT)
+            dialogBinding.switchEditSupportsVision.isChecked = template.defaultSupportsVision
+        }
+
+        dialogBinding.btnEditResetPrompt.setOnClickListener {
+            dialogBinding.etEditSystemPrompt.setText(PetRepository.DEFAULT_SYSTEM_PROMPT)
+        }
+
+        fun buildDraftProfile(): ApiProfile {
+            return ApiProfile(
+                id = existing?.id ?: UUID.randomUUID().toString(),
+                name = dialogBinding.etEditProfileName.text?.toString().orEmpty().trim(),
+                baseUrl = dialogBinding.etEditBaseUrl.text?.toString().orEmpty().trim(),
+                apiKey = dialogBinding.etEditApiKey.text?.toString().orEmpty().trim(),
+                model = dialogBinding.etEditModel.text?.toString().orEmpty().trim(),
+                systemPrompt = dialogBinding.etEditSystemPrompt.text?.toString().orEmpty().trim()
+                    .ifBlank { PetRepository.DEFAULT_SYSTEM_PROMPT },
+                supportsVision = dialogBinding.switchEditSupportsVision.isChecked
+            )
+        }
+
+        dialogBinding.btnEditTestConnection.setOnClickListener {
+            val draft = buildDraftProfile()
+            runProfileConnectionTest(draft, testButton = dialogBinding.btnEditTestConnection)
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(if (isNew) "新建 API 接口档案" else "编辑 API 接口档案")
+            .setView(dialogBinding.root)
+            .setPositiveButton("保存") { _, _ ->
+                val saved = PetRepository.saveApiProfile(this, buildDraftProfile())
+                refreshProfiles()
+                Toast.makeText(this, "已保存档案：${saved.name}", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun runProfileConnectionTest(
+        profile: ApiProfile,
+        testButton: com.google.android.material.button.MaterialButton? = null
+    ) {
+        if (profile.apiKey.isBlank()) {
+            Toast.makeText(this, "请先填写 API Key 再测试连接", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (profile.baseUrl.isBlank() || profile.model.isBlank()) {
+            Toast.makeText(this, "请先填写完整的 Base URL 与 Model 名称", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        testButton?.isEnabled = false
+        testButton?.text = "测试中..."
+        Toast.makeText(this, "正在测试「${profile.name}」连通性...", Toast.LENGTH_SHORT).show()
+
+        lifecycleScope.launch {
+            val result = AiClient.testConnection(profile)
+            testButton?.isEnabled = true
+            testButton?.text = "测试连接"
+            when (result) {
+                is AiResult.Success -> {
+                    val preview = result.reply.replace("\n", " ").take(40)
+                    val visionNote = if (profile.supportsVision) {
+                        "\n（提示：连通性测试使用纯文本探活；已勾选多模态，截屏/选图解题时将支持看图路由）"
+                    } else {
+                        ""
                     }
+                    MaterialAlertDialogBuilder(this@MainActivity)
+                        .setTitle("连接成功（HTTP ${result.httpCode}）")
+                        .setMessage("档案：${profile.name}\n模型返回：$preview$visionNote")
+                        .setPositiveButton("太棒了", null)
+                        .show()
+                }
+
+                is AiResult.Error -> {
+                    MaterialAlertDialogBuilder(this@MainActivity)
+                        .setTitle("连接失败")
+                        .setMessage("档案：${profile.name}\n错误信息：${result.message}\n\n可前往「教程 → 常见报错速查表」排查原因。")
+                        .setPositiveButton("知道了", null)
+                        .show()
                 }
             }
         }
     }
 
-    private fun readAiConfigFromInputs(): AiConfig {
-        return AiConfig(
-            preset = selectedPreset,
-            apiKey = binding.etApiKey.text?.toString().orEmpty().trim(),
-            baseUrl = binding.etBaseUrl.text?.toString().orEmpty().trim(),
-            model = binding.etModel.text?.toString().orEmpty().trim(),
-            systemPrompt = binding.etSystemPrompt.text?.toString().orEmpty().trim()
-                .ifBlank { PetRepository.DEFAULT_SYSTEM_PROMPT }
-        )
-    }
+    // ==================== Tab 3: Collections ====================
 
-    private fun setupMemoSection() {
+    private fun setupCollectionsTab() {
+        val ui = binding.tabCollections
+
+        favoriteAdapter = FavoriteAdapter(
+            onViewFull = { item -> showFavoriteDetailDialog(item) },
+            onCopy = { item ->
+                copyToClipboard("favorite", "${item.questionSummary}\n\n${item.answerContent}")
+                Toast.makeText(this, "已复制收藏内容", Toast.LENGTH_SHORT).show()
+            },
+            onDelete = { item ->
+                PetRepository.deleteFavorite(this, item.id)
+                refreshFavorites()
+                Toast.makeText(this, "已删除收藏", Toast.LENGTH_SHORT).show()
+            }
+        )
+        ui.rvFavorites.layoutManager = LinearLayoutManager(this)
+        ui.rvFavorites.adapter = favoriteAdapter
+
+        ui.etSearchFavorites.doAfterTextChanged { editable ->
+            currentFavoriteQuery = editable?.toString().orEmpty().trim()
+            refreshFavorites()
+        }
+
+        ui.btnExportFavoritesMd.setOnClickListener {
+            val items = getFilteredFavorites()
+            if (items.isEmpty()) {
+                Toast.makeText(this, "当前没有可导出的收藏记录", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+            exportMarkdownLauncher.launch("星宠错题收藏_$stamp.md")
+        }
+
+        ui.btnExportFavoritesTxt.setOnClickListener {
+            val items = getFilteredFavorites()
+            if (items.isEmpty()) {
+                Toast.makeText(this, "当前没有可导出的收藏记录", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+            exportPlainTextLauncher.launch("星宠错题收藏_$stamp.txt")
+        }
+
+        // Memos
         memoAdapter = MemoAdapter(
             onCopy = { memo ->
                 copyToClipboard("memo", memo.content)
@@ -226,43 +686,126 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "已删除闪念", Toast.LENGTH_SHORT).show()
             }
         )
-        binding.rvMemos.layoutManager = LinearLayoutManager(this)
-        binding.rvMemos.adapter = memoAdapter
-
-        binding.btnOpenMemoPopup.setOnClickListener {
+        ui.rvMemos.layoutManager = LinearLayoutManager(this)
+        ui.rvMemos.adapter = memoAdapter
+        ui.btnOpenMemoPopup.setOnClickListener {
             startActivity(Intent(this, MemoPopupActivity::class.java))
         }
-        refreshMemos()
-    }
 
-    private fun refreshMemos() {
-        val memos = PetRepository.getMemos(this)
-        memoAdapter.submitList(memos)
-        binding.tvMemoHeader.text = "闪念笔记（${memos.size}）"
-        binding.tvMemoEmpty.visibility = if (memos.isEmpty()) View.VISIBLE else View.GONE
-        binding.rvMemos.visibility = if (memos.isEmpty()) View.GONE else View.VISIBLE
-    }
-
-    private fun setupWordBankSection() {
+        // Word banks
         loadWordBanksIntoInputs()
-
-        binding.btnSaveWordBanks.setOnClickListener {
-            PetRepository.saveBanterLines(this, binding.etBanterLines.text?.toString().orEmpty())
-            PetRepository.saveQuickPhrases(this, binding.etQuickPhrases.text?.toString().orEmpty())
+        ui.btnSaveWordBanks.setOnClickListener {
+            PetRepository.saveBanterLines(this, ui.etBanterLines.text?.toString().orEmpty())
+            PetRepository.saveQuickPhrases(this, ui.etQuickPhrases.text?.toString().orEmpty())
             Toast.makeText(this, "吐槽词库与常用短语已保存", Toast.LENGTH_SHORT).show()
         }
-
-        binding.btnResetWordBanks.setOnClickListener {
+        ui.btnResetWordBanks.setOnClickListener {
             PetRepository.resetWordBanks(this)
             loadWordBanksIntoInputs()
             Toast.makeText(this, "已恢复默认词库", Toast.LENGTH_SHORT).show()
         }
+
+        refreshFavorites()
+        refreshMemos()
+    }
+
+    private fun getFilteredFavorites(): List<FavoriteItem> {
+        val all = PetRepository.getFavorites(this)
+        if (currentFavoriteQuery.isBlank()) return all
+        val q = currentFavoriteQuery.lowercase(Locale.ROOT)
+        return all.filter { item ->
+            item.questionSummary.lowercase(Locale.ROOT).contains(q) ||
+                item.answerContent.lowercase(Locale.ROOT).contains(q) ||
+                item.modelName.lowercase(Locale.ROOT).contains(q)
+        }
+    }
+
+    private fun refreshFavorites() {
+        val ui = binding.tabCollections
+        val filtered = getFilteredFavorites()
+        val totalCount = PetRepository.getFavorites(this).size
+        favoriteAdapter.submitList(filtered)
+        ui.tvFavoritesHeader.text = if (currentFavoriteQuery.isBlank()) {
+            "错题与 AI 收藏（$totalCount）"
+        } else {
+            "错题与 AI 收藏（${filtered.size}/$totalCount）"
+        }
+        ui.tvFavoritesEmpty.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
+        ui.rvFavorites.visibility = if (filtered.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    private fun showFavoriteDetailDialog(item: FavoriteItem) {
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+        val meta = buildString {
+            append("时间：${fmt.format(Date(item.createdAt))}")
+            if (item.modelName.isNotBlank()) append("\n模型：${item.modelName}")
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(item.questionSummary)
+            .setMessage("$meta\n\n${item.answerContent}")
+            .setPositiveButton("复制全文") { _, _ ->
+                copyToClipboard("favorite", "${item.questionSummary}\n\n${item.answerContent}")
+                Toast.makeText(this, "已复制收藏全文", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun writeFavoritesExport(uri: Uri, asMarkdown: Boolean) {
+        val items = getFilteredFavorites()
+        val content = if (asMarkdown) {
+            PetRepository.buildFavoritesMarkdown(items)
+        } else {
+            PetRepository.buildFavoritesPlainText(items)
+        }
+        try {
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(content.toByteArray(Charsets.UTF_8))
+                out.flush()
+            }
+            Toast.makeText(this, "已成功导出 ${items.size} 条收藏记录 ✨", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "导出失败：${e.localizedMessage ?: "无法写入文件"}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun refreshMemos() {
+        val ui = binding.tabCollections
+        val memos = PetRepository.getMemos(this)
+        memoAdapter.submitList(memos)
+        ui.tvMemoHeader.text = "闪念笔记（${memos.size}）"
+        ui.tvMemoEmpty.visibility = if (memos.isEmpty()) View.VISIBLE else View.GONE
+        ui.rvMemos.visibility = if (memos.isEmpty()) View.GONE else View.VISIBLE
     }
 
     private fun loadWordBanksIntoInputs() {
-        binding.etBanterLines.setText(PetRepository.getBanterLines(this).joinToString("\n"))
-        binding.etQuickPhrases.setText(PetRepository.getQuickPhrases(this).joinToString("\n"))
+        val ui = binding.tabCollections
+        ui.etBanterLines.setText(PetRepository.getBanterLines(this).joinToString("\n"))
+        ui.etQuickPhrases.setText(PetRepository.getQuickPhrases(this).joinToString("\n"))
     }
+
+    // ==================== Tab 4: Offline Tutorial ====================
+
+    private fun setupTutorialTab() {
+        val ui = binding.tabTutorial
+        ui.contentTutorialSetup.text = TutorialContent.setupGuide
+        ui.contentTutorialApi.text = TutorialContent.apiGuide
+        ui.contentTutorialErrors.text = TutorialContent.errorGuide
+
+        bindCollapsibleSection(ui.headerTutorialSetup, ui.contentTutorialSetup, ui.arrowTutorialSetup)
+        bindCollapsibleSection(ui.headerTutorialApi, ui.contentTutorialApi, ui.arrowTutorialApi)
+        bindCollapsibleSection(ui.headerTutorialErrors, ui.contentTutorialErrors, ui.arrowTutorialErrors)
+    }
+
+    private fun bindCollapsibleSection(header: View, content: TextView, arrow: TextView) {
+        header.setOnClickListener {
+            val isVisible = content.visibility == View.VISIBLE
+            content.visibility = if (isVisible) View.GONE else View.VISIBLE
+            arrow.text = if (isVisible) "▸ 展开" else "▾ 收起"
+        }
+    }
+
+    // ==================== Reactive Flows ====================
 
     private fun observeFlows() {
         lifecycleScope.launch {
@@ -270,10 +813,18 @@ class MainActivity : AppCompatActivity() {
                 launch {
                     combine(
                         PetStateManager.isPetRunning,
-                        PetStateManager.state
-                    ) { running, state ->
+                        PetStateManager.isPetHiddenByUser,
+                        PetStateManager.state,
+                        PetStateManager.focusTimerRemainingSec
+                    ) { running, hidden, state, remainingSec ->
                         if (!running) {
                             "状态：未召唤"
+                        } else if (hidden) {
+                            "状态：运行中 · 已隐藏（可在通知栏恢复）"
+                        } else if (remainingSec > 0) {
+                            val m = remainingSec / 60
+                            val s = remainingSec % 60
+                            String.format(Locale.US, "状态：专注倒计时 %02d:%02d", m, s)
                         } else {
                             val label = when (state) {
                                 PetState.IDLE -> "运行中 · 待机溜达"
@@ -285,17 +836,48 @@ class MainActivity : AppCompatActivity() {
                             "状态：$label"
                         }
                     }.collect { statusText ->
-                        binding.tvPetStatus.text = statusText
+                        binding.tabConsole.tvPetStatus.text = statusText
+                    }
+                }
+
+                launch {
+                    PetStateManager.focusTimerRemainingSec.collect { remaining ->
+                        binding.tabConsole.btnOpenFocusTimer.text = if (remaining > 0) {
+                            val m = remaining / 60
+                            val s = remaining % 60
+                            String.format(Locale.US, "⏱ 专注中 %02d:%02d", m, s)
+                        } else {
+                            "⏱ 专注倒计时"
+                        }
                     }
                 }
 
                 launch {
                     PetStateManager.isCompanionWorkMode.collect { enabled ->
-                        if (binding.switchCompanionWork.isChecked != enabled) {
-                            suppressSwitchListener = true
-                            binding.switchCompanionWork.isChecked = enabled
-                            suppressSwitchListener = false
+                        val sw = binding.tabConsole.switchCompanionWork
+                        if (sw.isChecked != enabled) {
+                            suppressCompanionSwitch = true
+                            sw.isChecked = enabled
+                            suppressCompanionSwitch = false
                         }
+                    }
+                }
+
+                launch {
+                    PetStateManager.appearanceVersion.collect {
+                        refreshAppearanceUiFromRepo()
+                    }
+                }
+
+                launch {
+                    PetStateManager.profilesVersion.collect {
+                        refreshProfiles()
+                    }
+                }
+
+                launch {
+                    PetStateManager.favoritesVersion.collect {
+                        refreshFavorites()
                     }
                 }
 

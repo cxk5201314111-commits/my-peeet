@@ -40,6 +40,11 @@
             android:theme="@style/Theme.StarPet" />
 
         <activity
+            android:name=".CustomAvatarActivity"
+            android:exported="false"
+            android:theme="@style/Theme.StarPet" />
+
+        <activity
             android:name=".MemoPopupActivity"
             android:excludeFromRecents="true"
             android:exported="false"

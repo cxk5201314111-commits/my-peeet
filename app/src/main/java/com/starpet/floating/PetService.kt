@@ -1,5 +1,7 @@
 package com.starpet.floating
 
+import android.animation.AnimatorSet
+import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Notification
@@ -13,7 +15,13 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.graphics.PixelFormat
+import android.graphics.SurfaceTexture
+import android.graphics.drawable.AnimatedImageDrawable
+import android.graphics.drawable.Drawable
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -27,10 +35,13 @@ import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
@@ -46,8 +57,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
-import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.random.Random
 
@@ -79,10 +93,16 @@ class PetService : Service() {
 
     private lateinit var windowManager: WindowManager
     private var floatingView: View? = null
+    private var petMediaContainer: FrameLayout? = null
     private var ivPet: ImageView? = null
-    private var tvBubble: TextView? = null
+    private var texturePetVideo: TextureView? = null
     private var tvTimerBadge: TextView? = null
     private lateinit var layoutParams: WindowManager.LayoutParams
+
+    // Separate overlay window for speech bubbles so showing a bubble NEVER resizes or shifts the pet
+    private var speechBubbleView: View? = null
+    private var tvSpeechBubble: TextView? = null
+    private var speechBubbleParams: WindowManager.LayoutParams? = null
 
     private val idleFrames = intArrayOf(
         R.drawable.pet_idle_01,
@@ -131,7 +151,22 @@ class PetService : Service() {
     private var isTouchActive = false
     private var wanderAnimator: ValueAnimator? = null
     private var edgeAnimator: ValueAnimator? = null
-    private var bubbleAppliedOffset = 0
+    private var facingScaleX: Float = 1f
+
+    // Custom avatar runtime state
+    private var customAvatarConfig: CustomAvatarConfig = CustomAvatarConfig()
+    private var activeRenderKey: String? = null
+    private var avatarLoadJob: Job? = null
+    private var customStaticBitmap: Bitmap? = null
+    private var customAnimatedFrames: List<Bitmap> = emptyList()
+    private var activeAnimatedDrawable: Drawable? = null
+    private var mediaPlayer: MediaPlayer? = null
+    private var videoSurface: Surface? = null
+    private var pendingVideoPath: String? = null
+    private var currentVideoWidth: Int = 0
+    private var currentVideoHeight: Int = 0
+    private var isUsingBuiltinFrames: Boolean = true
+    private var microAnimSet: AnimatorSet? = null
 
     // V2/V3 state flags
     private var appearanceConfig: AppearanceConfig = AppearanceConfig()
@@ -184,10 +219,18 @@ class PetService : Service() {
 
     private val frameRunnable = object : Runnable {
         override fun run() {
-            val frames = framesForState(currentState)
-            if (frames.isNotEmpty()) {
-                ivPet?.setImageResource(frames[currentFrameIndex % frames.size])
-                currentFrameIndex = (currentFrameIndex + 1) % frames.size
+            if (isUsingBuiltinFrames) {
+                val frames = framesForState(currentState)
+                if (frames.isNotEmpty()) {
+                    ivPet?.setImageResource(frames[currentFrameIndex % frames.size])
+                    currentFrameIndex = (currentFrameIndex + 1) % frames.size
+                }
+            } else if (customAnimatedFrames.isNotEmpty()) {
+                val bmp = customAnimatedFrames[currentFrameIndex % customAnimatedFrames.size]
+                if (!bmp.isRecycled) {
+                    ivPet?.setImageBitmap(bmp)
+                }
+                currentFrameIndex = (currentFrameIndex + 1) % customAnimatedFrames.size
             }
             mainHandler.postDelayed(this, FRAME_INTERVAL_MS)
         }
@@ -243,6 +286,7 @@ class PetService : Service() {
         AppLogger.i(TAG, "PetService onCreate")
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         appearanceConfig = PetRepository.loadAppearanceConfig(this)
+        customAvatarConfig = PetRepository.loadCustomAvatarConfig(this)
         isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
         startForegroundSafely()
@@ -259,6 +303,7 @@ class PetService : Service() {
 
         setupFloatingWindow()
         applyAppearanceConfig(resetFade = true)
+        renderAvatarForState(currentState, forceReload = true)
         syncScreenshotMonitorState()
         observeStateFlows()
         registerBatteryReceiverSafely()
@@ -344,6 +389,9 @@ class PetService : Service() {
             cropOverlay.dismiss()
         }
         dismissQuickSolveBubble(animate = false)
+        hideBubbleInternal()
+        stopMicroAnimation()
+        releaseCustomMediaResources()
         focusTimerJob?.cancel()
         serviceScope.cancel()
         wanderAnimator?.cancel()
@@ -355,9 +403,12 @@ class PetService : Service() {
             } catch (_: Exception) {
             }
         }
+        videoSurface?.release()
+        videoSurface = null
         floatingView = null
+        petMediaContainer = null
         ivPet = null
-        tvBubble = null
+        texturePetVideo = null
         tvTimerBadge = null
         PetStateManager.setPetRunning(false)
         PetStateManager.restoreDefaultState()
@@ -476,12 +527,22 @@ class PetService : Service() {
     private fun setupFloatingWindow() {
         val view = LayoutInflater.from(this).inflate(R.layout.layout_floating_pet, null)
         floatingView = view
+        petMediaContainer = view.findViewById(R.id.petMediaContainer)
         ivPet = view.findViewById(R.id.ivPet)
-        tvBubble = view.findViewById(R.id.tvBubble)
+        texturePetVideo = view.findViewById(R.id.texturePetVideo)
         tvTimerBadge = view.findViewById(R.id.tvTimerBadge)
+
+        setupVideoTextureListener()
 
         val dm = resources.displayMetrics
         val petSizePx = scaledPetSizePx()
+        val estViewW = petSizePx + dpToPx(8)
+        val estViewH = petSizePx + dpToPx(8)
+        val maxX = (dm.widthPixels - estViewW).coerceAtLeast(0)
+        val minY = statusBarTopMarginPx()
+        val maxY = (dm.heightPixels - estViewH).coerceAtLeast(minY)
+        val savedPos = PetRepository.loadPetPosition(this)
+
         layoutParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -491,11 +552,11 @@ class PetService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (dm.widthPixels - petSizePx - dpToPx(8)).coerceAtLeast(0)
-            y = (dm.heightPixels * 0.42f).roundToInt()
+            x = savedPos?.first?.coerceIn(0, maxX) ?: (dm.widthPixels - petSizePx - dpToPx(8)).coerceAtLeast(0)
+            y = savedPos?.second?.coerceIn(minY, maxY) ?: (dm.heightPixels * 0.42f).roundToInt().coerceIn(minY, maxY)
         }
 
-        setupTouchGestures(ivPet!!)
+        setupTouchGestures(petMediaContainer!!)
         windowManager.addView(view, layoutParams)
         updateFloatingVisibility()
     }
@@ -526,17 +587,25 @@ class PetService : Service() {
                 }
             }
         }
+        serviceScope.launch {
+            PetStateManager.avatarVersion.collectLatest {
+                customAvatarConfig = PetRepository.loadCustomAvatarConfig(this@PetService)
+                AppLogger.i(TAG, "Custom avatar config refreshed: mode=${customAvatarConfig.mode.id}")
+                renderAvatarForState(currentState, forceReload = true)
+            }
+        }
     }
 
     private fun applyAppearanceConfig(resetFade: Boolean) {
         val sizePx = scaledPetSizePx()
-        ivPet?.let { pet ->
-            val lp = pet.layoutParams
+        petMediaContainer?.let { container ->
+            val lp = container.layoutParams
             if (lp.width != sizePx || lp.height != sizePx) {
                 lp.width = sizePx
                 lp.height = sizePx
-                pet.layoutParams = lp
-                pet.requestLayout()
+                container.layoutParams = lp
+                container.requestLayout()
+                container.post { updateVideoFitCenterTransform() }
             }
         }
         if (!appearanceConfig.edgeHalfHideEnabled && isEdgeHidden) {
@@ -556,6 +625,9 @@ class PetService : Service() {
             isHiddenForCropOverlay ||
             (appearanceConfig.autoHideLandscape && isLandscape)
         view.visibility = if (shouldHide) View.INVISIBLE else View.VISIBLE
+        if (shouldHide) {
+            hideBubbleInternal()
+        }
     }
 
     private fun resetIdleFadeTimer() {
@@ -571,7 +643,8 @@ class PetService : Service() {
     }
 
     private fun applyStateChange(newState: PetState) {
-        if (currentState != newState) {
+        val stateChanged = currentState != newState
+        if (stateChanged) {
             currentState = newState
             currentFrameIndex = 0
         }
@@ -580,7 +653,7 @@ class PetService : Service() {
         if (newState != PetState.IDLE) {
             wanderAnimator?.cancel()
             if (newState == PetState.WORK || newState == PetState.GENERATING || newState == PetState.DONE) {
-                ivPet?.scaleX = 1f
+                setFacingDirection(1f)
             }
         }
 
@@ -588,9 +661,422 @@ class PetService : Service() {
             mainHandler.postDelayed(doneResetRunnable, DONE_DURATION_MS)
         }
 
-        val frames = framesForState(newState)
+        renderAvatarForState(newState, forceReload = false)
+    }
+
+    private fun setFacingDirection(scaleX: Float) {
+        facingScaleX = scaleX
+        ivPet?.scaleX = scaleX
+        texturePetVideo?.scaleX = scaleX
+    }
+
+    // ==================== Custom Avatar Rendering ====================
+
+    private fun setupVideoTextureListener() {
+        val tv = texturePetVideo ?: return
+        tv.isOpaque = false
+        tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+                videoSurface?.release()
+                videoSurface = Surface(surfaceTexture)
+                val path = pendingVideoPath
+                if (!path.isNullOrBlank()) {
+                    startMediaPlayerWithSurface(path)
+                }
+            }
+
+            override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+                updateVideoFitCenterTransform()
+            }
+
+            override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
+                stopMediaPlayerOnly()
+                videoSurface?.release()
+                videoSurface = null
+                return true
+            }
+
+            override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
+        }
+    }
+
+    private fun renderAvatarForState(state: PetState, forceReload: Boolean) {
+        val resolved = CustomAvatarHelper.resolveSlotForState(customAvatarConfig, state)
+        if (resolved == null) {
+            // Fall back to built-in default frames
+            val builtinKey = "BUILTIN"
+            if (forceReload || activeRenderKey != builtinKey) {
+                releaseCustomMediaResources()
+                activeRenderKey = builtinKey
+                isUsingBuiltinFrames = true
+                texturePetVideo?.visibility = View.GONE
+                ivPet?.visibility = View.VISIBLE
+                stopMicroAnimation()
+            }
+            val frames = framesForState(state)
+            if (frames.isNotEmpty()) {
+                ivPet?.setImageResource(frames[0])
+            }
+            return
+        }
+
+        val (slot, isSimpleOrFallback) = resolved
+        val removeWhiteBg = customAvatarConfig.removeWhiteBackground
+        val desiredKey = "${slot.filePath}|${slot.mediaType.id}|$removeWhiteBg"
+
+        if (!forceReload && activeRenderKey == desiredKey) {
+            // Same media already loaded (e.g., simple mode state transition): only refresh micro-animation
+            updateMicroAnimationForState(state, shouldAnimate = isSimpleOrFallback || slot.mediaType == CustomMediaType.IMAGE)
+            return
+        }
+
+        avatarLoadJob?.cancel()
+        releaseCustomMediaResources()
+        activeRenderKey = desiredKey
+        isUsingBuiltinFrames = false
+
+        val file = File(slot.filePath)
+        if (!file.exists()) {
+            AppLogger.w(TAG, "Custom avatar file missing (${slot.filePath}), falling back to default")
+            fallbackToBuiltinAvatar(state)
+            return
+        }
+
+        when (slot.mediaType) {
+            CustomMediaType.VIDEO -> {
+                if (!removeWhiteBg) {
+                    showNativeVideoAvatar(file, state, isSimpleOrFallback)
+                } else {
+                    loadWhiteKeyedVideoFrames(file, state, isSimpleOrFallback, desiredKey)
+                }
+            }
+
+            CustomMediaType.GIF -> {
+                loadGifAvatar(file, removeWhiteBg, state, isSimpleOrFallback, desiredKey)
+            }
+
+            CustomMediaType.IMAGE -> {
+                loadStaticImageAvatar(file, removeWhiteBg, state, desiredKey)
+            }
+        }
+    }
+
+    private fun showNativeVideoAvatar(file: File, state: PetState, isSimpleOrFallback: Boolean) {
+        ivPet?.visibility = View.GONE
+        texturePetVideo?.visibility = View.VISIBLE
+        pendingVideoPath = file.absolutePath
+        updateMicroAnimationForState(state, shouldAnimate = isSimpleOrFallback)
+
+        val tv = texturePetVideo
+        if (tv != null && tv.isAvailable) {
+            if (videoSurface == null) {
+                tv.surfaceTexture?.let { videoSurface = Surface(it) }
+            }
+            startMediaPlayerWithSurface(file.absolutePath)
+        }
+    }
+
+    private fun startMediaPlayerWithSurface(filePath: String) {
+        stopMediaPlayerOnly()
+        val surface = videoSurface ?: return
+        try {
+            val mp = MediaPlayer().apply {
+                setDataSource(filePath)
+                setSurface(surface)
+                isLooping = true
+                setVolume(0f, 0f)
+                setOnVideoSizeChangedListener { _, width, height ->
+                    currentVideoWidth = width
+                    currentVideoHeight = height
+                    updateVideoFitCenterTransform()
+                }
+                setOnPreparedListener { player ->
+                    currentVideoWidth = player.videoWidth
+                    currentVideoHeight = player.videoHeight
+                    updateVideoFitCenterTransform()
+                    player.start()
+                }
+                setOnErrorListener { _, what, extra ->
+                    AppLogger.e(TAG, "MediaPlayer error (what=$what, extra=$extra) for $filePath, falling back")
+                    mainHandler.post { fallbackToBuiltinAvatar(currentState) }
+                    true
+                }
+                prepareAsync()
+            }
+            mediaPlayer = mp
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "Failed to start custom MP4 avatar $filePath", e)
+            fallbackToBuiltinAvatar(currentState)
+        }
+    }
+
+    private fun updateVideoFitCenterTransform() {
+        val tv = texturePetVideo ?: return
+        val viewW = tv.width.toFloat()
+        val viewH = tv.height.toFloat()
+        val videoW = currentVideoWidth.toFloat()
+        val videoH = currentVideoHeight.toFloat()
+        if (viewW <= 0f || viewH <= 0f || videoW <= 0f || videoH <= 0f) return
+
+        val scale = min(viewW / videoW, viewH / videoH)
+        val scaledW = videoW * scale
+        val scaledH = videoH * scale
+        val scaleX = scaledW / viewW
+        val scaleY = scaledH / viewH
+        val dx = (viewW - scaledW) / 2f
+        val dy = (viewH - scaledH) / 2f
+
+        val matrix = Matrix()
+        matrix.setScale(scaleX, scaleY)
+        matrix.postTranslate(dx, dy)
+        tv.setTransform(matrix)
+    }
+
+    private fun loadWhiteKeyedVideoFrames(
+        file: File,
+        state: PetState,
+        isSimpleOrFallback: Boolean,
+        expectedKey: String
+    ) {
+        texturePetVideo?.visibility = View.GONE
+        ivPet?.visibility = View.VISIBLE
+        avatarLoadJob = serviceScope.launch {
+            val frames = withContext(Dispatchers.IO) {
+                CustomAvatarHelper.extractVideoFramesWithWhiteKey(file, maxSidePx = 320, maxFrames = 14)
+            }
+            if (activeRenderKey != expectedKey) {
+                frames.forEach { if (!it.isRecycled) it.recycle() }
+                return@launch
+            }
+            if (frames.isEmpty()) {
+                AppLogger.w(TAG, "White-key video frame extraction returned empty for ${file.name}, falling back to native video")
+                showNativeVideoAvatar(file, state, isSimpleOrFallback)
+                return@launch
+            }
+            customAnimatedFrames = frames
+            currentFrameIndex = 0
+            ivPet?.setImageBitmap(frames[0])
+            updateMicroAnimationForState(state, shouldAnimate = isSimpleOrFallback)
+        }
+    }
+
+    private fun loadGifAvatar(
+        file: File,
+        removeWhiteBg: Boolean,
+        state: PetState,
+        isSimpleOrFallback: Boolean,
+        expectedKey: String
+    ) {
+        texturePetVideo?.visibility = View.GONE
+        ivPet?.visibility = View.VISIBLE
+        avatarLoadJob = serviceScope.launch {
+            if (!removeWhiteBg && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val drawable = withContext(Dispatchers.IO) {
+                    CustomAvatarHelper.decodeGifDrawableNative(file, maxSidePx = 512)
+                }
+                if (activeRenderKey != expectedKey) return@launch
+                if (drawable != null) {
+                    activeAnimatedDrawable = drawable
+                    ivPet?.setImageDrawable(drawable)
+                    if (drawable is AnimatedImageDrawable) {
+                        drawable.start()
+                    }
+                    updateMicroAnimationForState(state, shouldAnimate = isSimpleOrFallback)
+                    return@launch
+                }
+            }
+
+            val frames = withContext(Dispatchers.IO) {
+                CustomAvatarHelper.extractGifFrames(
+                    file = file,
+                    maxSidePx = if (removeWhiteBg) 320 else 420,
+                    maxFrames = 14,
+                    removeWhiteBg = removeWhiteBg
+                )
+            }
+            if (activeRenderKey != expectedKey) {
+                frames.forEach { if (!it.isRecycled) it.recycle() }
+                return@launch
+            }
+            if (frames.isEmpty()) {
+                AppLogger.e(TAG, "Failed to decode custom GIF ${file.name}, falling back to default")
+                fallbackToBuiltinAvatar(state)
+                return@launch
+            }
+            customAnimatedFrames = frames
+            currentFrameIndex = 0
+            ivPet?.setImageBitmap(frames[0])
+            updateMicroAnimationForState(state, shouldAnimate = isSimpleOrFallback)
+        }
+    }
+
+    private fun loadStaticImageAvatar(
+        file: File,
+        removeWhiteBg: Boolean,
+        state: PetState,
+        expectedKey: String
+    ) {
+        texturePetVideo?.visibility = View.GONE
+        ivPet?.visibility = View.VISIBLE
+        avatarLoadJob = serviceScope.launch {
+            val bmp = withContext(Dispatchers.IO) {
+                CustomAvatarHelper.decodeStaticBitmap(file, maxSidePx = 512, removeWhiteBg = removeWhiteBg)
+            }
+            if (activeRenderKey != expectedKey) {
+                bmp?.let { if (!it.isRecycled) it.recycle() }
+                return@launch
+            }
+            if (bmp == null) {
+                AppLogger.e(TAG, "Failed to decode custom image ${file.name}, falling back to default")
+                fallbackToBuiltinAvatar(state)
+                return@launch
+            }
+            customStaticBitmap = bmp
+            ivPet?.setImageBitmap(bmp)
+            updateMicroAnimationForState(state, shouldAnimate = true)
+        }
+    }
+
+    private fun fallbackToBuiltinAvatar(state: PetState) {
+        releaseCustomMediaResources()
+        activeRenderKey = "BUILTIN_FALLBACK"
+        isUsingBuiltinFrames = true
+        texturePetVideo?.visibility = View.GONE
+        ivPet?.visibility = View.VISIBLE
+        stopMicroAnimation()
+        val frames = framesForState(state)
         if (frames.isNotEmpty()) {
             ivPet?.setImageResource(frames[0])
+        }
+    }
+
+    private fun updateMicroAnimationForState(state: PetState, shouldAnimate: Boolean) {
+        stopMicroAnimation()
+        val target = petMediaContainer ?: return
+        if (!shouldAnimate) return
+
+        when (state) {
+            PetState.IDLE -> {
+                val sx = ObjectAnimator.ofFloat(target, View.SCALE_X, 1f, 1.03f, 1f).apply {
+                    repeatCount = ValueAnimator.INFINITE
+                    duration = 2200L
+                }
+                val sy = ObjectAnimator.ofFloat(target, View.SCALE_Y, 1f, 1.03f, 1f).apply {
+                    repeatCount = ValueAnimator.INFINITE
+                    duration = 2200L
+                }
+                microAnimSet = AnimatorSet().apply {
+                    playTogether(sx, sy)
+                    start()
+                }
+            }
+
+            PetState.WAKE -> {
+                val sx = ObjectAnimator.ofFloat(target, View.SCALE_X, 1f, 1.12f, 0.96f, 1f).apply {
+                    duration = 360L
+                }
+                val sy = ObjectAnimator.ofFloat(target, View.SCALE_Y, 1f, 1.12f, 0.96f, 1f).apply {
+                    duration = 360L
+                }
+                microAnimSet = AnimatorSet().apply {
+                    playTogether(sx, sy)
+                    start()
+                }
+            }
+
+            PetState.WORK -> {
+                val sx = ObjectAnimator.ofFloat(target, View.SCALE_X, 1f, 1.045f, 1f).apply {
+                    repeatCount = ValueAnimator.INFINITE
+                    duration = 1400L
+                }
+                val sy = ObjectAnimator.ofFloat(target, View.SCALE_Y, 1f, 1.045f, 1f).apply {
+                    repeatCount = ValueAnimator.INFINITE
+                    duration = 1400L
+                }
+                microAnimSet = AnimatorSet().apply {
+                    playTogether(sx, sy)
+                    start()
+                }
+            }
+
+            PetState.GENERATING -> {
+                val sx = ObjectAnimator.ofFloat(target, View.SCALE_X, 1f, 1.09f, 0.97f, 1f).apply {
+                    repeatCount = ValueAnimator.INFINITE
+                    duration = 720L
+                }
+                val sy = ObjectAnimator.ofFloat(target, View.SCALE_Y, 1f, 1.09f, 0.97f, 1f).apply {
+                    repeatCount = ValueAnimator.INFINITE
+                    duration = 720L
+                }
+                microAnimSet = AnimatorSet().apply {
+                    playTogether(sx, sy)
+                    start()
+                }
+            }
+
+            PetState.DONE -> {
+                val sx = ObjectAnimator.ofFloat(target, View.SCALE_X, 1f, 1.15f, 0.95f, 1.08f, 1f).apply {
+                    duration = 560L
+                }
+                val sy = ObjectAnimator.ofFloat(target, View.SCALE_Y, 1f, 1.15f, 0.95f, 1.08f, 1f).apply {
+                    duration = 560L
+                }
+                microAnimSet = AnimatorSet().apply {
+                    playTogether(sx, sy)
+                    start()
+                }
+            }
+        }
+    }
+
+    private fun stopMicroAnimation() {
+        microAnimSet?.cancel()
+        microAnimSet = null
+        petMediaContainer?.scaleX = 1f
+        petMediaContainer?.scaleY = 1f
+    }
+
+    private fun stopMediaPlayerOnly() {
+        mediaPlayer?.let { mp ->
+            try {
+                if (mp.isPlaying) mp.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                mp.reset()
+                mp.release()
+            } catch (_: Exception) {
+            }
+        }
+        mediaPlayer = null
+    }
+
+    private fun releaseCustomMediaResources() {
+        avatarLoadJob?.cancel()
+        avatarLoadJob = null
+        pendingVideoPath = null
+        currentVideoWidth = 0
+        currentVideoHeight = 0
+        stopMediaPlayerOnly()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            (activeAnimatedDrawable as? AnimatedImageDrawable)?.stop()
+        }
+        activeAnimatedDrawable = null
+
+        ivPet?.setImageDrawable(null)
+
+        customStaticBitmap?.let { bmp ->
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+        customStaticBitmap = null
+
+        if (customAnimatedFrames.isNotEmpty()) {
+            val toRecycle = customAnimatedFrames
+            customAnimatedFrames = emptyList()
+            toRecycle.forEach { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
         }
     }
 
@@ -604,11 +1090,15 @@ class PetService : Service() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun setupTouchGestures(target: View) {
-        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
-        var downRawX = 0f
-        var downRawY = 0f
-        var startX = 0
-        var startY = 0
+        // Drag threshold: system scaledTouchSlop with a minimum floor of 12dp to prevent tap jitter
+        val dragThresholdPx = max(
+            ViewConfiguration.get(this).scaledTouchSlop.toFloat(),
+            dpToPx(12).toFloat()
+        )
+        var initialTouchX = 0f
+        var initialTouchY = 0f
+        var initialX = 0
+        var initialY = 0
         var longPressTriggered = false
         var movedBeyondSlop = false
         var wasFadedOnDown = false
@@ -640,6 +1130,7 @@ class PetService : Service() {
         target.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    // Strictly record initial coordinates only; NEVER update window layout here
                     wanderAnimator?.cancel()
                     edgeAnimator?.cancel()
                     wasFadedOnDown = isIdleFaded
@@ -648,39 +1139,46 @@ class PetService : Service() {
                     isDragging = false
                     movedBeyondSlop = false
                     longPressTriggered = false
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    startX = layoutParams.x
-                    startY = layoutParams.y
+                    initialTouchX = event.rawX
+                    initialTouchY = event.rawY
+                    initialX = layoutParams.x
+                    initialY = layoutParams.y
                     mainHandler.postDelayed(longPressRunnable, LONG_PRESS_MS)
                     true
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    if (!longPressTriggered && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                    val dx = event.rawX - initialTouchX
+                    val dy = event.rawY - initialTouchY
+
+                    if (!isDragging) {
+                        val distance = hypot(dx.toDouble(), dy.toDouble())
+                        if (longPressTriggered || distance <= dragThresholdPx) {
+                            // Strictly never mutate params.x/y or call updateViewLayout while not dragging
+                            return@setOnTouchListener true
+                        }
                         movedBeyondSlop = true
                         mainHandler.removeCallbacks(longPressRunnable)
                         if (appearanceConfig.positionLocked) {
-                            // Position is locked: do not drag window
+                            // Position is locked: do not enter drag or modify window layout
                             return@setOnTouchListener true
                         }
                         mainHandler.removeCallbacks(tapCommitRunnable)
                         tapCount = 0
-                        if (!isDragging) {
-                            isDragging = true
-                            isEdgeHidden = false
-                            mainHandler.removeCallbacks(tapWakeResetRunnable)
-                            PetStateManager.setState(PetState.WAKE)
-                        }
-                        val maxX = maxVisibleX()
-                        val minY = statusBarTopMarginPx()
-                        val maxY = maxVisibleY()
-                        layoutParams.x = (startX + dx).roundToInt().coerceIn(-dpToPx(24), maxX + dpToPx(24))
-                        layoutParams.y = (startY + dy).roundToInt().coerceIn(minY, maxY)
-                        updateWindowLayoutSafely()
+                        isDragging = true
+                        isEdgeHidden = false
+                        hideBubbleInternal()
+                        mainHandler.removeCallbacks(tapWakeResetRunnable)
+                        PetStateManager.setState(PetState.WAKE)
                     }
+
+                    // Active drag: compute smoothly from initialX + dx, initialY + dy (Gravity.TOP | START)
+                    val maxX = maxVisibleX()
+                    val minY = statusBarTopMarginPx()
+                    val maxY = maxVisibleY()
+                    layoutParams.x = (initialX + dx).roundToInt().coerceIn(-dpToPx(24), maxX + dpToPx(24))
+                    layoutParams.y = (initialY + dy).roundToInt().coerceIn(minY, maxY)
+                    updateWindowLayoutSafely()
                     true
                 }
 
@@ -690,10 +1188,12 @@ class PetService : Service() {
                     resetIdleFadeTimer()
 
                     if (isDragging) {
+                        // End drag, snap/clamp and persist final position; do NOT trigger clicks
                         isDragging = false
                         PetStateManager.restoreDefaultState()
-                        handleDragReleaseSnap()
+                        handleDragReleaseSnap(persistPosition = true)
                     } else if (!longPressTriggered && !movedBeyondSlop && event.actionMasked == MotionEvent.ACTION_UP) {
+                        // Pure tap: never move position or overwrite saved coordinates
                         if (isEdgeHidden) {
                             tapCount = 0
                             mainHandler.removeCallbacks(tapCommitRunnable)
@@ -1146,7 +1646,7 @@ class PetService : Service() {
 
     // ==================== Edge Half-Hide & Wander ====================
 
-    private fun handleDragReleaseSnap() {
+    private fun handleDragReleaseSnap(persistPosition: Boolean = false) {
         val maxX = maxVisibleX()
         if (appearanceConfig.edgeHalfHideEnabled) {
             val threshold = dpToPx(24)
@@ -1154,15 +1654,24 @@ class PetService : Service() {
                 isEdgeHidden = true
                 edgeHiddenOnLeft = true
                 snapToCurrentEdgeHiddenSide(animate = true)
+                if (persistPosition) {
+                    PetRepository.savePetPosition(this, 0, layoutParams.y)
+                }
                 return
             } else if (layoutParams.x >= maxX - threshold) {
                 isEdgeHidden = true
                 edgeHiddenOnLeft = false
                 snapToCurrentEdgeHiddenSide(animate = true)
+                if (persistPosition) {
+                    PetRepository.savePetPosition(this, maxX, layoutParams.y)
+                }
                 return
             }
         }
         clampFloatingPositionToScreen()
+        if (persistPosition) {
+            PetRepository.savePetPosition(this, layoutParams.x, layoutParams.y)
+        }
     }
 
     private fun snapToCurrentEdgeHiddenSide(animate: Boolean) {
@@ -1234,7 +1743,7 @@ class PetService : Service() {
         }
         if (targetX == layoutParams.x) return
 
-        ivPet?.scaleX = if (moveRight) -1f else 1f
+        setFacingDirection(if (moveRight) -1f else 1f)
 
         val fromX = layoutParams.x
         wanderAnimator?.cancel()
@@ -1253,36 +1762,73 @@ class PetService : Service() {
         }
     }
 
+    @SuppressLint("InflateParams")
     private fun showBubbleInternal(text: String, durationMs: Long) {
-        val bubble = tvBubble ?: return
+        if (floatingView?.visibility != View.VISIBLE) return
         mainHandler.removeCallbacks(hideBubbleRunnable)
 
-        val wasHidden = bubble.visibility != View.VISIBLE
-        bubble.text = text
-        bubble.visibility = View.VISIBLE
+        val dm = resources.displayMetrics
+        val bubbleView = speechBubbleView ?: LayoutInflater.from(this)
+            .inflate(R.layout.layout_pet_speech_bubble, null).also { v ->
+                speechBubbleView = v
+                tvSpeechBubble = v.findViewById(R.id.tvSpeechBubble)
+            }
+        val tv = tvSpeechBubble ?: return
+        tv.text = text
 
-        if (wasHidden) {
-            val offset = dpToPx(34)
-            val minY = statusBarTopMarginPx()
-            val actualShift = minOf(offset, (layoutParams.y - minY).coerceAtLeast(0))
-            bubbleAppliedOffset = actualShift
-            layoutParams.y = (layoutParams.y - actualShift).coerceAtLeast(minY)
-            updateWindowLayoutSafely()
+        // Measure actual bubble dimensions so we place it neatly above/below the pet without shifting the pet
+        val maxWSpec = View.MeasureSpec.makeMeasureSpec(dm.widthPixels - dpToPx(24), View.MeasureSpec.AT_MOST)
+        val maxHSpec = View.MeasureSpec.makeMeasureSpec(dm.heightPixels / 3, View.MeasureSpec.AT_MOST)
+        bubbleView.measure(maxWSpec, maxHSpec)
+        val bubbleW = bubbleView.measuredWidth.coerceAtLeast(dpToPx(64))
+        val bubbleH = bubbleView.measuredHeight.coerceAtLeast(dpToPx(32))
+
+        val petCenterX = layoutParams.x + currentViewWidth() / 2
+        val minX = dpToPx(8)
+        val maxX = (dm.widthPixels - bubbleW - dpToPx(8)).coerceAtLeast(minX)
+        val targetX = (petCenterX - bubbleW / 2).coerceIn(minX, maxX)
+
+        val minY = statusBarTopMarginPx() + dpToPx(6)
+        val aboveY = layoutParams.y - bubbleH - dpToPx(4)
+        val maxY = (dm.heightPixels - bubbleH - dpToPx(24)).coerceAtLeast(minY)
+        val targetY = if (aboveY >= minY) {
+            aboveY
+        } else {
+            (layoutParams.y + currentViewHeight() + dpToPx(4)).coerceIn(minY, maxY)
+        }
+
+        val params = speechBubbleParams ?: WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+        }.also { speechBubbleParams = it }
+
+        params.x = targetX
+        params.y = targetY
+
+        try {
+            if (bubbleView.isAttachedToWindow) {
+                windowManager.updateViewLayout(bubbleView, params)
+            } else {
+                windowManager.addView(bubbleView, params)
+            }
+        } catch (e: Exception) {
+            AppLogger.w(TAG, "Failed to display speech bubble overlay", e)
         }
 
         mainHandler.postDelayed(hideBubbleRunnable, durationMs)
     }
 
     private fun hideBubbleInternal() {
-        val bubble = tvBubble ?: return
-        if (bubble.visibility == View.VISIBLE) {
-            bubble.visibility = View.GONE
-            if (bubbleAppliedOffset > 0) {
-                layoutParams.y = (layoutParams.y + bubbleAppliedOffset).coerceAtMost(maxVisibleY())
-                bubbleAppliedOffset = 0
-                updateWindowLayoutSafely()
-            }
-        }
+        mainHandler.removeCallbacks(hideBubbleRunnable)
+        val view = speechBubbleView ?: return
+        removeViewSafely(view)
     }
 
     private fun scaledPetSizePx(): Int {

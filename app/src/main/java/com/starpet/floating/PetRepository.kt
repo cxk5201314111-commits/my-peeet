@@ -90,6 +90,63 @@ enum class ScreenshotMode(val id: String, val label: String) {
     }
 }
 
+enum class CustomAvatarMode(val id: String, val label: String) {
+    DEFAULT("default", "内置默认形象"),
+    SINGLE_MEDIA("single_media", "一键换图（简单模式）"),
+    PER_STATE("per_state", "按状态自定义（进阶模式）");
+
+    companion object {
+        fun fromId(id: String?): CustomAvatarMode =
+            entries.firstOrNull { it.id == id } ?: DEFAULT
+    }
+}
+
+enum class CustomMediaType(val id: String, val label: String) {
+    IMAGE("image", "图片"),
+    GIF("gif", "GIF 动图"),
+    VIDEO("video", "MP4 视频");
+
+    companion object {
+        fun fromId(id: String?): CustomMediaType =
+            entries.firstOrNull { it.id == id } ?: IMAGE
+    }
+}
+
+data class CustomAvatarSlot(
+    val filePath: String,
+    val mediaType: CustomMediaType,
+    val displayName: String = ""
+)
+
+data class CustomAvatarConfig(
+    val mode: CustomAvatarMode = CustomAvatarMode.DEFAULT,
+    val removeWhiteBackground: Boolean = false,
+    val singleMedia: CustomAvatarSlot? = null,
+    val stateSlots: Map<PetState, CustomAvatarSlot> = emptyMap()
+) {
+    fun getSummaryText(): String = when (mode) {
+        CustomAvatarMode.DEFAULT -> "当前：内置默认星宠形象"
+        CustomAvatarMode.SINGLE_MEDIA -> {
+            val slot = singleMedia
+            if (slot != null) {
+                val bgHint = if (removeWhiteBackground) " · 已开去白底" else ""
+                "当前：一键换图（${slot.mediaType.label}$bgHint）"
+            } else {
+                "当前：一键换图模式（尚未选图，回退默认形象）"
+            }
+        }
+        CustomAvatarMode.PER_STATE -> {
+            val count = stateSlots.size
+            val bgHint = if (removeWhiteBackground) " · 已开去白底" else ""
+            if (count > 0) {
+                "当前：按状态自定义（已配 $count/5 个状态$bgHint）"
+            } else {
+                "当前：按状态自定义（尚未配置槽位，回退默认形象）"
+            }
+        }
+    }
+}
+
 enum class GestureAction(val id: String, val label: String) {
     NONE("none", "无操作"),
     BANTER("banter", "随机吐槽气泡"),
@@ -194,6 +251,12 @@ object PetRepository {
     private const val KEY_BANTER_LINES = "banter_lines_text"
     private const val KEY_QUICK_PHRASES = "quick_phrases_text"
     private const val KEY_COMPANION_WORK = "companion_work_mode"
+
+    // Pet window position & custom avatar keys
+    private const val KEY_PET_POS_SAVED = "pet_window_pos_saved"
+    private const val KEY_PET_POS_X = "pet_window_pos_x"
+    private const val KEY_PET_POS_Y = "pet_window_pos_y"
+    private const val KEY_CUSTOM_AVATAR_JSON = "custom_avatar_config_json"
 
     const val DEFAULT_SYSTEM_PROMPT =
         "你是住在主人手机桌面上的软萌星宠「团子」，手里常年抱着一颗小星星。" +
@@ -587,6 +650,93 @@ object PetRepository {
 
     fun saveCompanionWorkMode(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_COMPANION_WORK, enabled).apply()
+    }
+
+    // ==================== Pet Window Position ====================
+
+    fun loadPetPosition(context: Context): Pair<Int, Int>? {
+        val sp = prefs(context)
+        if (!sp.getBoolean(KEY_PET_POS_SAVED, false)) return null
+        return sp.getInt(KEY_PET_POS_X, 0) to sp.getInt(KEY_PET_POS_Y, 0)
+    }
+
+    fun savePetPosition(context: Context, x: Int, y: Int) {
+        prefs(context).edit()
+            .putBoolean(KEY_PET_POS_SAVED, true)
+            .putInt(KEY_PET_POS_X, x)
+            .putInt(KEY_PET_POS_Y, y)
+            .apply()
+    }
+
+    // ==================== Custom Avatar ====================
+
+    fun loadCustomAvatarConfig(context: Context): CustomAvatarConfig {
+        val raw = prefs(context).getString(KEY_CUSTOM_AVATAR_JSON, null) ?: return CustomAvatarConfig()
+        return try {
+            val root = JSONObject(raw)
+            val mode = CustomAvatarMode.fromId(root.optString("mode", CustomAvatarMode.DEFAULT.id))
+            val removeWhiteBg = root.optBoolean("removeWhiteBackground", false)
+
+            val singleSlot = parseAvatarSlot(root.optJSONObject("singleMedia"))
+            val stateSlots = mutableMapOf<PetState, CustomAvatarSlot>()
+            val slotsObj = root.optJSONObject("stateSlots")
+            if (slotsObj != null) {
+                PetState.entries.forEach { state ->
+                    val slot = parseAvatarSlot(slotsObj.optJSONObject(state.name))
+                    if (slot != null) {
+                        stateSlots[state] = slot
+                    }
+                }
+            }
+            CustomAvatarConfig(
+                mode = mode,
+                removeWhiteBackground = removeWhiteBg,
+                singleMedia = singleSlot,
+                stateSlots = stateSlots
+            )
+        } catch (e: Exception) {
+            AppLogger.w("PetRepository", "Failed to parse custom avatar config, falling back to default", e)
+            CustomAvatarConfig()
+        }
+    }
+
+    fun saveCustomAvatarConfig(context: Context, config: CustomAvatarConfig) {
+        val root = JSONObject().apply {
+            put("mode", config.mode.id)
+            put("removeWhiteBackground", config.removeWhiteBackground)
+            config.singleMedia?.let { put("singleMedia", serializeAvatarSlot(it)) }
+            val slotsObj = JSONObject()
+            config.stateSlots.forEach { (state, slot) ->
+                slotsObj.put(state.name, serializeAvatarSlot(slot))
+            }
+            put("stateSlots", slotsObj)
+        }
+        prefs(context).edit()
+            .putString(KEY_CUSTOM_AVATAR_JSON, root.toString())
+            .apply()
+        PetStateManager.notifyAvatarChanged()
+    }
+
+    fun resetCustomAvatarConfig(context: Context) {
+        prefs(context).edit().remove(KEY_CUSTOM_AVATAR_JSON).apply()
+        PetStateManager.notifyAvatarChanged()
+    }
+
+    private fun parseAvatarSlot(obj: JSONObject?): CustomAvatarSlot? {
+        if (obj == null) return null
+        val path = obj.optString("filePath", "").trim()
+        if (path.isEmpty()) return null
+        val mediaType = CustomMediaType.fromId(obj.optString("mediaType", CustomMediaType.IMAGE.id))
+        val displayName = obj.optString("displayName", "")
+        return CustomAvatarSlot(filePath = path, mediaType = mediaType, displayName = displayName)
+    }
+
+    private fun serializeAvatarSlot(slot: CustomAvatarSlot): JSONObject {
+        return JSONObject().apply {
+            put("filePath", slot.filePath)
+            put("mediaType", slot.mediaType.id)
+            put("displayName", slot.displayName)
+        }
     }
 
     // ==================== Memos ====================

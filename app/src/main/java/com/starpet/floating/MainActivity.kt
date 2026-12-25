@@ -140,6 +140,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshPermissionLights()
         refreshGestureSummary()
+        refreshCustomAvatarSummary()
         refreshAppearanceUiFromRepo()
         refreshProfiles()
         refreshFavorites()
@@ -280,6 +281,11 @@ class MainActivity : AppCompatActivity() {
         ui.switchAutoHideLandscape.setOnCheckedChangeListener(onSwitchChange)
         ui.switchLowBatteryAlert.setOnCheckedChangeListener(onSwitchChange)
 
+        // Custom Avatar entry
+        ui.btnOpenCustomAvatar.setOnClickListener {
+            startActivity(Intent(this, CustomAvatarActivity::class.java))
+        }
+
         // Gesture settings entry
         ui.btnOpenGestureSettings.setOnClickListener {
             startActivity(Intent(this, GestureSettingsActivity::class.java))
@@ -299,6 +305,7 @@ class MainActivity : AppCompatActivity() {
         refreshAppearanceUiFromRepo()
         refreshPermissionLights()
         refreshGestureSummary()
+        refreshCustomAvatarSummary()
     }
 
     private fun refreshAppearanceUiFromRepo() {
@@ -580,6 +587,11 @@ class MainActivity : AppCompatActivity() {
                 "双击：${g.doubleTap.label}\n" +
                 "三击：${g.tripleTap.label}\n" +
                 "长按：${g.longPress.label}"
+    }
+
+    private fun refreshCustomAvatarSummary() {
+        val avatarCfg = PetRepository.loadCustomAvatarConfig(this)
+        binding.tabConsole.tvCustomAvatarSummary.text = avatarCfg.getSummaryText()
     }
 
     private fun summonPetWithChecks() {
@@ -1050,6 +1062,12 @@ class MainActivity : AppCompatActivity() {
                 launch {
                     PetStateManager.appearanceVersion.collect {
                         refreshAppearanceUiFromRepo()
+                    }
+                }
+
+                launch {
+                    PetStateManager.avatarVersion.collect {
+                        refreshCustomAvatarSummary()
                     }
                 }
 

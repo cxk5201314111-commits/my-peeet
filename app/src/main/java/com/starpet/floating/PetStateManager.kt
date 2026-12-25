@@ -68,6 +68,9 @@ object PetStateManager {
     private val _appearanceVersion = MutableStateFlow(0L)
     val appearanceVersion: StateFlow<Long> = _appearanceVersion.asStateFlow()
 
+    private val _avatarVersion = MutableStateFlow(0L)
+    val avatarVersion: StateFlow<Long> = _avatarVersion.asStateFlow()
+
     // Keep recent conversation messages in memory across popup opens until cleared
     private val _chatHistory = MutableStateFlow<List<ChatMessage>>(emptyList())
     val chatHistory: StateFlow<List<ChatMessage>> = _chatHistory.asStateFlow()
@@ -144,6 +147,10 @@ object PetStateManager {
 
     fun notifyAppearanceChanged() {
         _appearanceVersion.value = _appearanceVersion.value + 1L
+    }
+
+    fun notifyAvatarChanged() {
+        _avatarVersion.value = _avatarVersion.value + 1L
     }
 
     fun updateChatHistory(messages: List<ChatMessage>) {

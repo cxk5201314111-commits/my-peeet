@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">星宠桌宠</string>
+    <string name="notification_channel_name">星宠悬浮窗服务</string>
+    <string name="notification_channel_desc">保持可爱桌面星宠悬浮窗在前台稳定运行</string>
+    <string name="notification_title">星宠正在桌面陪你 ✨</string>
+    <string name="notification_text">单击吐槽 · 双击速记 · 长按AI对话</string>
+    <string name="action_recall_pet">收回桌宠</string>
+</resources>

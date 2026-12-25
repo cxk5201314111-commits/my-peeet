@@ -1,0 +1,26 @@
+# Media source files (large raw assets not packaged into APK or pushed to GitHub)
+*.mp4
+原图.jpg
+
+# Gradle & Android build outputs
+.gradle/
+build/
+app/build/
+captures/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# Local configuration & IDE
+local.properties
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Temp scripts / logs
+*.log
+__pycache__/
+*.pyc

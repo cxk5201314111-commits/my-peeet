@@ -14,6 +14,7 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.PixelFormat
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
@@ -22,7 +23,6 @@ import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import android.provider.Settings
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
@@ -45,7 +45,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import java.io.File
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -62,6 +62,7 @@ class PetService : Service() {
         const val ACTION_STOP_FOCUS_TIMER = "com.starpet.floating.ACTION_STOP_FOCUS_TIMER"
         const val EXTRA_FOCUS_MINUTES = "extra_focus_minutes"
 
+        private const val TAG = "PetService"
         private const val CHANNEL_ID = "starpet_overlay_channel"
         private const val NOTIFICATION_ID = 1001
         private const val BASE_PET_SIZE_DP = 104
@@ -70,7 +71,7 @@ class PetService : Service() {
         private const val MULTI_TAP_WINDOW_MS = 260L
         private const val DONE_DURATION_MS = 2800L
         private const val TAP_WAKE_DURATION_MS = 2500L
-        private const val SCREENSHOT_HIDE_DELAY_MS = 120L
+        private const val QUICK_SOLVE_BUBBLE_TIMEOUT_MS = 5000L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -132,16 +133,27 @@ class PetService : Service() {
     private var edgeAnimator: ValueAnimator? = null
     private var bubbleAppliedOffset = 0
 
-    // V2 state flags
+    // V2/V3 state flags
     private var appearanceConfig: AppearanceConfig = AppearanceConfig()
     private var isHiddenByUser = false
-    private var isHiddenForScreenshot = false
+    private var isHiddenForCropOverlay = false
     private var isLandscape = false
     private var isIdleFaded = false
     private var isEdgeHidden = false
     private var edgeHiddenOnLeft = false
     private var lowBatteryAlertedInCycle = false
     private var focusTimerJob: Job? = null
+
+    // Screenshot auto-solve monitor, quick bubble & floating crop overlay
+    private lateinit var screenshotMonitor: ScreenshotMonitor
+    private lateinit var cropOverlay: ScreenshotCropOverlay
+    private var quickSolveBubbleView: View? = null
+    private var pendingQuickScreenshot: DetectedScreenshot? = null
+
+    private val quickBubbleAutoHideRunnable = Runnable {
+        AppLogger.i(TAG, "Quick solve bubble auto-dismissed after 5s timeout")
+        dismissQuickSolveBubble(animate = true)
+    }
 
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -162,7 +174,7 @@ class PetService : Service() {
 
             if (cfg.lowBatteryAlertEnabled && pct <= cfg.lowBatteryThreshold && !lowBatteryAlertedInCycle) {
                 lowBatteryAlertedInCycle = true
-                if (!isHiddenByUser && !isHiddenForScreenshot) {
+                if (!isHiddenByUser && !isHiddenForCropOverlay) {
                     resetIdleFadeTimer()
                     showBubbleInternal("电量只剩 ${pct}% 啦，快给手机充充电吧⚡", 4500L)
                 }
@@ -212,7 +224,7 @@ class PetService : Service() {
                 !isTouchActive &&
                 !isEdgeHidden &&
                 !isHiddenByUser &&
-                !isHiddenForScreenshot &&
+                !isHiddenForCropOverlay &&
                 !appearanceConfig.positionLocked &&
                 !(appearanceConfig.autoHideLandscape && isLandscape) &&
                 floatingView != null
@@ -228,6 +240,7 @@ class PetService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        AppLogger.i(TAG, "PetService onCreate")
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         appearanceConfig = PetRepository.loadAppearanceConfig(this)
         isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -239,14 +252,20 @@ class PetService : Service() {
         PetStateManager.setPetRunning(true)
         PetStateManager.setPetHiddenByUser(false)
 
+        cropOverlay = ScreenshotCropOverlay(this, windowManager, serviceScope)
+        screenshotMonitor = ScreenshotMonitor(this) { detected ->
+            onNewScreenshotDetected(detected)
+        }
+
         setupFloatingWindow()
         applyAppearanceConfig(resetFade = true)
+        syncScreenshotMonitorState()
         observeStateFlows()
         registerBatteryReceiverSafely()
 
         // Greet on summon with WAKE + short welcome bubble
         PetStateManager.setState(PetState.WAKE)
-        PetStateManager.showBubble("星宠上线啦！三击截屏解题 · 长按聊 AI ✨", 2800L)
+        PetStateManager.showBubble("星宠上线啦！系统截屏弹「搜一下」· 长按聊 AI ✨", 2800L)
         mainHandler.postDelayed(tapWakeResetRunnable, 2400L)
 
         mainHandler.post(frameRunnable)
@@ -279,7 +298,7 @@ class PetService : Service() {
                 val locked = PetRepository.togglePositionLocked(this)
                 appearanceConfig = PetRepository.loadAppearanceConfig(this)
                 refreshNotification()
-                if (!isHiddenByUser && !isHiddenForScreenshot) {
+                if (!isHiddenByUser && !isHiddenForCropOverlay) {
                     resetIdleFadeTimer()
                     showBubbleInternal(
                         if (locked) "位置已锁定，放心刷题滑动吧🔒" else "位置已解锁，可以自由拖动我啦🔓",
@@ -313,10 +332,18 @@ class PetService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        AppLogger.i(TAG, "PetService onDestroy")
         try {
             unregisterReceiver(batteryReceiver)
         } catch (_: Exception) {
         }
+        if (::screenshotMonitor.isInitialized) {
+            screenshotMonitor.destroy()
+        }
+        if (::cropOverlay.isInitialized) {
+            cropOverlay.dismiss()
+        }
+        dismissQuickSolveBubble(animate = false)
         focusTimerJob?.cancel()
         serviceScope.cancel()
         wanderAnimator?.cancel()
@@ -351,21 +378,30 @@ class PetService : Service() {
     private fun startForegroundSafely() {
         createNotificationChannel()
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            AppLogger.i(TAG, "Foreground service started (specialUse)")
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "startForeground failed", e)
         }
     }
 
     private fun refreshNotification() {
         val manager = getSystemService(NotificationManager::class.java) ?: return
-        manager.notify(NOTIFICATION_ID, buildNotification())
+        try {
+            manager.notify(NOTIFICATION_ID, buildNotification())
+        } catch (e: Exception) {
+            AppLogger.w(TAG, "refreshNotification failed", e)
+        }
     }
 
     private fun createNotificationChannel() {
@@ -377,6 +413,10 @@ class PetService : Service() {
         ).apply {
             description = getString(R.string.notification_channel_desc)
             setShowBadge(false)
+            enableVibration(false)
+            enableLights(false)
+            setSound(null, null)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
         manager.createNotificationChannel(channel)
     }
@@ -421,6 +461,9 @@ class PetService : Service() {
             .setContentTitle(getString(R.string.notification_title))
             .setContentText(getString(R.string.notification_text))
             .setContentIntent(mainPendingIntent)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setOngoing(true)
             .setSilent(true)
             .addAction(0, visLabel, toggleVisPending)
@@ -477,6 +520,7 @@ class PetService : Service() {
                 val prevLock = appearanceConfig.positionLocked
                 appearanceConfig = PetRepository.loadAppearanceConfig(this@PetService)
                 applyAppearanceConfig(resetFade = true)
+                syncScreenshotMonitorState()
                 if (prevLock != appearanceConfig.positionLocked) {
                     refreshNotification()
                 }
@@ -509,7 +553,7 @@ class PetService : Service() {
     private fun updateFloatingVisibility() {
         val view = floatingView ?: return
         val shouldHide = isHiddenByUser ||
-            isHiddenForScreenshot ||
+            isHiddenForCropOverlay ||
             (appearanceConfig.autoHideLandscape && isLandscape)
         view.visibility = if (shouldHide) View.INVISIBLE else View.VISIBLE
     }
@@ -794,56 +838,243 @@ class PetService : Service() {
         }
     }
 
-    private fun triggerScreenshotSolve() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            Toast.makeText(
-                this,
-                "当前系统低于 Android 11，暂不支持无障碍截屏，请使用 AI 对话窗内的「相册选图」按钮",
-                Toast.LENGTH_LONG
-            ).show()
-            showBubbleInternal("Android 10 及以下请用对话窗的「相册选图」哦", 3200L)
+    // ==================== Screenshot Monitor & Anti-Disturb Bubble ====================
+
+    private fun syncScreenshotMonitorState() {
+        if (!::screenshotMonitor.isInitialized) return
+        if (appearanceConfig.screenshotAutoSolveEnabled) {
+            screenshotMonitor.start()
+        } else {
+            screenshotMonitor.stop()
+            dismissQuickSolveBubble(animate = false)
+        }
+    }
+
+    private fun onNewScreenshotDetected(detected: DetectedScreenshot) {
+        if (!appearanceConfig.screenshotAutoSolveEnabled) return
+        if (::cropOverlay.isInitialized && cropOverlay.isVisible()) {
+            AppLogger.i(TAG, "Crop overlay already visible, skipping quick bubble for id=${detected.mediaId}")
             return
         }
+        if (!PermissionHelper.hasOverlayPermission(this)) {
+            AppLogger.w(TAG, "Cannot show quick solve bubble: overlay permission not granted")
+            return
+        }
+        showQuickSolveBubble(detected)
+    }
 
-        val accService = PetAccessibilityService.instance
-        if (accService == null) {
-            Toast.makeText(
-                this,
-                "请先开启无障碍服务「星宠桌宠截屏助手」（Android 13+ 侧载安装请先在应用信息里打开“允许受限制的设置”）",
-                Toast.LENGTH_LONG
-            ).show()
-            try {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                })
-            } catch (_: Exception) {
+    @SuppressLint("InflateParams")
+    private fun showQuickSolveBubble(detected: DetectedScreenshot) {
+        dismissQuickSolveBubble(animate = false)
+        pendingQuickScreenshot = detected
+
+        val bubbleView = LayoutInflater.from(this).inflate(R.layout.layout_quick_solve_bubble, null)
+        val tvAction = bubbleView.findViewById<TextView>(R.id.tvQuickSolveAction)
+        tvAction.text = if (appearanceConfig.screenshotMode == ScreenshotMode.CROP_REGION) {
+            "🔍 搜一下"
+        } else {
+            "🔍 全屏搜"
+        }
+
+        val dm = resources.displayMetrics
+        val approxBubbleW = dpToPx(104)
+        val approxBubbleH = dpToPx(42)
+        val minY = statusBarTopMarginPx() + dpToPx(8)
+        val maxY = (dm.heightPixels - approxBubbleH - dpToPx(32)).coerceAtLeast(minY)
+        val maxX = (dm.widthPixels - approxBubbleW - dpToPx(8)).coerceAtLeast(dpToPx(8))
+
+        val petVisible = floatingView?.visibility == View.VISIBLE
+        val targetX: Int
+        val targetY: Int
+        if (petVisible) {
+            val petCenterX = layoutParams.x + currentViewWidth() / 2
+            targetX = (petCenterX - approxBubbleW / 2).coerceIn(dpToPx(8), maxX)
+            val aboveY = layoutParams.y - approxBubbleH - dpToPx(6)
+            targetY = if (aboveY >= minY) {
+                aboveY
+            } else {
+                (layoutParams.y + currentViewHeight() + dpToPx(6)).coerceIn(minY, maxY)
             }
+        } else {
+            targetX = maxX
+            targetY = (dm.heightPixels * 0.36f).roundToInt().coerceIn(minY, maxY)
+        }
+
+        val bubbleParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = targetX
+            y = targetY
+        }
+
+        bubbleView.alpha = 0f
+        bubbleView.scaleX = 0.85f
+        bubbleView.scaleY = 0.85f
+
+        tvAction.setOnClickListener {
+            val shot = pendingQuickScreenshot
+            dismissQuickSolveBubble(animate = false)
+            if (shot != null) {
+                AppLogger.i(
+                    TAG,
+                    "User tapped quick solve bubble for id=${shot.mediaId}, mode=${appearanceConfig.screenshotMode.id}"
+                )
+                handleScreenshotSolve(shot.contentUri)
+            }
+        }
+
+        try {
+            windowManager.addView(bubbleView, bubbleParams)
+            quickSolveBubbleView = bubbleView
+            bubbleView.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(180L)
+                .start()
+            mainHandler.removeCallbacks(quickBubbleAutoHideRunnable)
+            mainHandler.postDelayed(quickBubbleAutoHideRunnable, QUICK_SOLVE_BUBBLE_TIMEOUT_MS)
+            AppLogger.i(TAG, "Quick solve bubble displayed for id=${detected.mediaId} (auto-hide in 5s)")
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "Failed to show quick solve bubble", e)
+            pendingQuickScreenshot = null
+        }
+    }
+
+    private fun dismissQuickSolveBubble(animate: Boolean) {
+        mainHandler.removeCallbacks(quickBubbleAutoHideRunnable)
+        val view = quickSolveBubbleView ?: run {
+            pendingQuickScreenshot = null
+            return
+        }
+        quickSolveBubbleView = null
+        pendingQuickScreenshot = null
+
+        if (!animate) {
+            removeViewSafely(view)
             return
         }
 
-        // Temporarily hide floating pet for ~120ms so pet does not appear in screenshot
-        hideBubbleInternal()
-        isHiddenForScreenshot = true
-        updateFloatingVisibility()
+        view.animate().cancel()
+        view.animate()
+            .alpha(0f)
+            .scaleX(0.88f)
+            .scaleY(0.88f)
+            .setDuration(240L)
+            .withEndAction { removeViewSafely(view) }
+            .start()
+    }
 
-        mainHandler.postDelayed({
-            val shotFile = File(cacheDir, "last_shot.jpg")
-            accService.captureScreenToFile(shotFile) { success, errorMsg ->
-                isHiddenForScreenshot = false
-                updateFloatingVisibility()
-                if (success) {
-                    val cropIntent = Intent(this, ScreenshotCropActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        putExtra(ScreenshotCropActivity.EXTRA_IMAGE_PATH, shotFile.absolutePath)
+    private fun removeViewSafely(view: View) {
+        try {
+            if (view.isAttachedToWindow) {
+                windowManager.removeView(view)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun triggerScreenshotSolve() {
+        if (!PermissionHelper.hasAnyMediaPermission(this)) {
+            AppLogger.w(TAG, "Manual screenshot solve blocked: missing photo permission")
+            Toast.makeText(
+                this,
+                "请先在星宠主界面授予「相册/照片读取权限」（Android 14+ 请选全部允许）",
+                Toast.LENGTH_LONG
+            ).show()
+            showBubbleInternal("请先在主界面开启照片权限哦📷", 3000L)
+            return
+        }
+
+        serviceScope.launch {
+            val latest = screenshotMonitor.queryLatestScreenshot()
+            if (latest == null) {
+                AppLogger.i(TAG, "Manual screenshot solve: no recent screenshot found in MediaStore")
+                Toast.makeText(
+                    this@PetService,
+                    "未读取到系统截屏，请先使用手机截屏键截图（Android 14+ 请确认已选「全部允许」）",
+                    Toast.LENGTH_LONG
+                ).show()
+                showBubbleInternal("先用系统截屏再点「搜一下」哦✨", 2800L)
+            } else {
+                AppLogger.i(TAG, "Manual screenshot solve using latest screenshot id=${latest.mediaId}")
+                handleScreenshotSolve(latest.contentUri)
+            }
+        }
+    }
+
+    private fun handleScreenshotSolve(screenshotUri: Uri) {
+        when (appearanceConfig.screenshotMode) {
+            ScreenshotMode.FULL_SCREEN -> {
+                showBubbleInternal("正在准备整屏题目...", 2000L)
+                serviceScope.launch {
+                    val savedFile = withContext(Dispatchers.IO) {
+                        ImageUtils.copyUriToCompressedCacheJpeg(
+                            context = this@PetService,
+                            uri = screenshotUri,
+                            maxSidePx = 1280,
+                            quality = 82
+                        )
                     }
-                    startActivity(cropIntent)
-                } else {
-                    val msg = errorMsg ?: "截屏失败，请重试"
-                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                    showBubbleInternal(msg, 3000L)
+                    if (savedFile == null) {
+                        AppLogger.e(TAG, "Full-screen screenshot compress failed for uri=$screenshotUri")
+                        Toast.makeText(this@PetService, "截屏读取失败，请确认照片权限已全部允许", Toast.LENGTH_LONG).show()
+                        return@launch
+                    }
+                    launchAiChatWithImage(savedFile.absolutePath)
                 }
             }
-        }, SCREENSHOT_HIDE_DELAY_MS)
+
+            ScreenshotMode.CROP_REGION -> {
+                if (!PermissionHelper.hasOverlayPermission(this)) {
+                    Toast.makeText(this, "请先开启悬浮窗权限才能显示框选层", Toast.LENGTH_LONG).show()
+                    return
+                }
+                hideBubbleInternal()
+                isHiddenForCropOverlay = true
+                updateFloatingVisibility()
+
+                cropOverlay.show(
+                    screenshotUri = screenshotUri,
+                    onConfirmed = { croppedPath ->
+                        isHiddenForCropOverlay = false
+                        updateFloatingVisibility()
+                        launchAiChatWithImage(croppedPath)
+                    },
+                    onDismissed = {
+                        isHiddenForCropOverlay = false
+                        updateFloatingVisibility()
+                    }
+                )
+            }
+        }
+    }
+
+    private fun launchAiChatWithImage(imagePath: String) {
+        val solvePrompt = PetRepository.loadAppearanceConfig(this).solvePrompt
+        val chatIntent = Intent(this, AiChatPopupActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(AiChatPopupActivity.EXTRA_IMAGE_PATH, imagePath)
+            putExtra(AiChatPopupActivity.EXTRA_AUTO_PROMPT, solvePrompt)
+            putExtra(AiChatPopupActivity.EXTRA_AUTO_SEND, true)
+        }
+        try {
+            startActivity(chatIntent)
+            AppLogger.i(TAG, "Launched AiChatPopupActivity with image=$imagePath")
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "Failed to launch AiChatPopupActivity from PetService", e)
+            Toast.makeText(
+                this,
+                "无法自动弹出 AI 对话窗（若为小米/OPPO，请在系统权限开启「后台弹出界面」）",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     // ==================== Focus Countdown Timer ====================

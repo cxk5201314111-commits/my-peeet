@@ -257,7 +257,7 @@ class AiChatPopupActivity : AppCompatActivity() {
             .setTitle("未指定支持看图的 AI 接口")
             .setMessage(
                 "发图/截屏解题需要支持多模态（看图）的模型，以免发给纯文本模型报错 400。\n\n" +
-                    "请前往主界面「接口库」，新增或编辑支持看图的档案（例如混元 Hy4.1 flash 或 Google AI Studio），勾选「支持看图/多模态」并设为「看图解题默认档案」。"
+                    "请前往主界面「接口库」，新增或编辑支持看图的档案（例如混元 Hy4 flash 或 Google AI Studio），勾选「支持看图/多模态」并设为「看图解题默认档案」。"
             )
             .setPositiveButton("去接口库设置") { _, _ ->
                 startActivity(Intent(this, MainActivity::class.java).apply {

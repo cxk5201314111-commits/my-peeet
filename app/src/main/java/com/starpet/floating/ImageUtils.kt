@@ -86,6 +86,33 @@ object ImageUtils {
         }
     }
 
+    fun decodeSampledBitmapFromUri(context: Context, uri: Uri, maxSidePx: Int = 2400): Bitmap? {
+        return try {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, boundsOpts)
+            }
+            val origW = boundsOpts.outWidth
+            val origH = boundsOpts.outHeight
+            if (origW <= 0 || origH <= 0) return null
+
+            var sampleSize = 1
+            while ((origW / sampleSize) > maxSidePx * 2 || (origH / sampleSize) > maxSidePx * 2) {
+                sampleSize *= 2
+            }
+
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, decodeOpts)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun decodeSampledBitmapFromFile(filePath: String, maxSidePx: Int = 2048): Bitmap? {
         return try {
             val file = File(filePath)

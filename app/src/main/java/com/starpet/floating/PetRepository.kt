@@ -34,10 +34,10 @@ enum class ApiTemplate(
     ),
     HUNYUAN_FLASH(
         id = "hunyuan_flash",
-        label = "混元 Hy4.1 flash（看图）",
-        defaultName = "混元 Hy4.1 flash（TokenHub）",
+        label = "混元 Hy4 flash（看图）",
+        defaultName = "混元 Hy4 flash（TokenHub）",
         defaultUrl = "https://tokenhub.tencentmaas.com/v1/chat/completions",
-        defaultModel = "hy4.1-flash",
+        defaultModel = "hy4-flash",
         defaultSupportsVision = true
     ),
     ZHIPU_FLASH(
@@ -80,12 +80,22 @@ data class ApiProfile(
     val supportsVision: Boolean = false
 )
 
+enum class ScreenshotMode(val id: String, val label: String) {
+    CROP_REGION("crop_region", "局部框选模式"),
+    FULL_SCREEN("full_screen", "全屏模式");
+
+    companion object {
+        fun fromId(id: String?): ScreenshotMode =
+            entries.firstOrNull { it.id == id } ?: CROP_REGION
+    }
+}
+
 enum class GestureAction(val id: String, val label: String) {
     NONE("none", "无操作"),
     BANTER("banter", "随机吐槽气泡"),
     OPEN_AI_CHAT("open_ai_chat", "打开 AI 对话窗"),
     OPEN_MEMO("open_memo", "打开闪念速记"),
-    SCREENSHOT_SOLVE("screenshot_solve", "截屏框选发 AI 解题"),
+    SCREENSHOT_SOLVE("screenshot_solve", "搜最新一张截屏（发 AI 解题）"),
     CLIPBOARD_EXPLAIN("clipboard_explain", "读取剪贴板一键解释或翻译"),
     FOCUS_TIMER("focus_timer", "打开专注倒计时"),
     TOGGLE_COMPANION_WORK("toggle_companion_work", "开启或关闭陪伴工作模式"),
@@ -119,6 +129,8 @@ data class AppearanceConfig(
     val autoHideLandscape: Boolean = false,
     val lowBatteryAlertEnabled: Boolean = true,
     val lowBatteryThreshold: Int = 20,
+    val screenshotAutoSolveEnabled: Boolean = true,
+    val screenshotMode: ScreenshotMode = ScreenshotMode.CROP_REGION,
     val clipboardPrompt: String = PetRepository.DEFAULT_CLIPBOARD_PROMPT,
     val solvePrompt: String = PetRepository.DEFAULT_SOLVE_PROMPT
 )
@@ -164,6 +176,9 @@ object PetRepository {
     private const val KEY_AUTO_HIDE_LANDSCAPE = "appearance_auto_hide_landscape"
     private const val KEY_LOW_BATTERY_ENABLED = "appearance_low_battery_enabled"
     private const val KEY_LOW_BATTERY_THRESHOLD = "appearance_low_battery_threshold"
+    private const val KEY_SCREENSHOT_AUTO_SOLVE = "screenshot_auto_solve_enabled"
+    private const val KEY_SCREENSHOT_MODE = "screenshot_solve_mode"
+    private const val KEY_HUNYUAN_MODEL_MIGRATED_V3 = "hunyuan_model_migrated_hy4_flash"
     private const val KEY_CLIPBOARD_PROMPT = "prompt_clipboard_explain"
     private const val KEY_SOLVE_PROMPT = "prompt_screenshot_solve"
 
@@ -192,7 +207,7 @@ object PetRepository {
         "戳我干嘛，小星星都要被你晃掉啦！",
         "抓到你又在摸鱼咯~ 不过歇会儿也行啦",
         "本星宠正在认真守护你的桌面✨",
-        "三击我可以截屏框选解题，长按可以随身聊 AI 哦！",
+        "系统截屏后点「搜一下」气泡就能解题，长按可以随身聊 AI 哦！",
         "双击我记一条闪念，免得转头又忘啦",
         "记得喝口水伸个懒腰，别硬撑着~",
         "再戳我就戴上耳机假装在加班咯",
@@ -233,8 +248,10 @@ object PetRepository {
             val prompt = sp.getString(KEY_V1_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT).orEmpty()
                 .trim().ifBlank { DEFAULT_SYSTEM_PROMPT }
             val modelLower = model.lowercase(Locale.ROOT)
+            val normalizedModel = if (modelLower == "hy4.1-flash") "hy4-flash" else model
             val inferredVision = template.defaultSupportsVision ||
-                modelLower.contains("hy4.1") ||
+                modelLower.contains("hy4") ||
+                modelLower.contains("hy-4") ||
                 modelLower.contains("vision") ||
                 modelLower.contains("gemini") ||
                 modelLower.contains("-vl") ||
@@ -244,7 +261,7 @@ object PetRepository {
                 name = "${template.defaultName}（已迁移）",
                 baseUrl = baseUrl,
                 apiKey = apiKey,
-                model = model,
+                model = normalizedModel,
                 systemPrompt = prompt,
                 supportsVision = inferredVision
             )
@@ -271,6 +288,7 @@ object PetRepository {
 
     fun getApiProfiles(context: Context): List<ApiProfile> {
         ensureProfilesInitialized(context)
+        migrateLegacyHunyuanModelIfNeeded(context)
         val raw = prefs(context).getString(KEY_API_PROFILES_V2, null) ?: return emptyList()
         return try {
             val arr = JSONArray(raw)
@@ -293,6 +311,48 @@ object PetRepository {
             }
         } catch (_: Exception) {
             emptyList()
+        }
+    }
+
+    @Synchronized
+    private fun migrateLegacyHunyuanModelIfNeeded(context: Context) {
+        val sp = prefs(context)
+        if (sp.getBoolean(KEY_HUNYUAN_MODEL_MIGRATED_V3, false)) return
+        val raw = sp.getString(KEY_API_PROFILES_V2, null)
+        if (raw.isNullOrBlank()) {
+            sp.edit().putBoolean(KEY_HUNYUAN_MODEL_MIGRATED_V3, true).apply()
+            return
+        }
+        try {
+            val arr = JSONArray(raw)
+            var changed = false
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val model = obj.optString("model", "").trim()
+                if (model.equals("hy4.1-flash", ignoreCase = true)) {
+                    obj.put("model", "hy4-flash")
+                    changed = true
+                } else if (model.equals("hy-4.1-flash", ignoreCase = true)) {
+                    obj.put("model", "hy-4-flash")
+                    changed = true
+                }
+                val name = obj.optString("name", "")
+                if (name.contains("Hy4.1", ignoreCase = true)) {
+                    val updatedName = name
+                        .replace("Hy4.1", "Hy4")
+                        .replace("hy4.1", "hy4")
+                        .replace("HY4.1", "HY4")
+                    obj.put("name", updatedName)
+                    changed = true
+                }
+            }
+            val editor = sp.edit().putBoolean(KEY_HUNYUAN_MODEL_MIGRATED_V3, true)
+            if (changed) {
+                editor.putString(KEY_API_PROFILES_V2, arr.toString())
+            }
+            editor.apply()
+        } catch (_: Exception) {
+            sp.edit().putBoolean(KEY_HUNYUAN_MODEL_MIGRATED_V3, true).apply()
         }
     }
 
@@ -455,6 +515,8 @@ object PetRepository {
             autoHideLandscape = sp.getBoolean(KEY_AUTO_HIDE_LANDSCAPE, false),
             lowBatteryAlertEnabled = sp.getBoolean(KEY_LOW_BATTERY_ENABLED, true),
             lowBatteryThreshold = sp.getInt(KEY_LOW_BATTERY_THRESHOLD, 20).coerceIn(5, 50),
+            screenshotAutoSolveEnabled = sp.getBoolean(KEY_SCREENSHOT_AUTO_SOLVE, true),
+            screenshotMode = ScreenshotMode.fromId(sp.getString(KEY_SCREENSHOT_MODE, null)),
             clipboardPrompt = sp.getString(KEY_CLIPBOARD_PROMPT, DEFAULT_CLIPBOARD_PROMPT)
                 .orEmpty().ifBlank { DEFAULT_CLIPBOARD_PROMPT },
             solvePrompt = sp.getString(KEY_SOLVE_PROMPT, DEFAULT_SOLVE_PROMPT)
@@ -475,6 +537,8 @@ object PetRepository {
             .putBoolean(KEY_AUTO_HIDE_LANDSCAPE, config.autoHideLandscape)
             .putBoolean(KEY_LOW_BATTERY_ENABLED, config.lowBatteryAlertEnabled)
             .putInt(KEY_LOW_BATTERY_THRESHOLD, config.lowBatteryThreshold.coerceIn(5, 50))
+            .putBoolean(KEY_SCREENSHOT_AUTO_SOLVE, config.screenshotAutoSolveEnabled)
+            .putString(KEY_SCREENSHOT_MODE, config.screenshotMode.id)
             .putString(KEY_CLIPBOARD_PROMPT, config.clipboardPrompt.trim().ifBlank { DEFAULT_CLIPBOARD_PROMPT })
             .putString(KEY_SOLVE_PROMPT, config.solvePrompt.trim().ifBlank { DEFAULT_SOLVE_PROMPT })
             .apply()

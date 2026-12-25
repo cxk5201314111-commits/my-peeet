@@ -52,7 +52,7 @@
                 android:layout_weight="1"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:text="12-25 18:30 · hy4.1-flash"
+                android:text="12-25 18:30 · hy4-flash"
                 android:textColor="@color/text_hint"
                 android:textSize="11sp" />
 

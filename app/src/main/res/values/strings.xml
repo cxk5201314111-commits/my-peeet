@@ -1,12 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">星宠桌宠</string>
-    <string name="notification_channel_name">星宠悬浮窗服务</string>
-    <string name="notification_channel_desc">保持可爱桌面星宠悬浮窗在前台稳定运行</string>
+    <string name="notification_channel_name">星宠保活与截屏监听</string>
+    <string name="notification_channel_desc">保持星宠悬浮窗与系统截屏自动搜题在后台静默稳定运行</string>
     <string name="notification_title">星宠正在桌面陪你 ✨</string>
-    <string name="notification_text">三击截屏解题 · 长按 AI 对话 · 通知栏可快捷控制</string>
+    <string name="notification_text">系统截屏后点「搜一下」即可解题 · 长按桌宠聊 AI</string>
     <string name="action_recall_pet">收回桌宠</string>
-    <string name="action_screenshot_solve">截屏解题</string>
-    <string name="accessibility_service_label">星宠桌宠截屏助手</string>
-    <string name="accessibility_service_desc">仅用于在您主动触发“截屏框选解题”时获取当前屏幕画面，不读取窗口文字、不收集任何隐私数据。</string>
+    <string name="action_screenshot_solve">搜最新截屏</string>
 </resources>

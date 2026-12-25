@@ -119,7 +119,7 @@
                         android:id="@+id/chipTplHunyuanFlash"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="+ 混元 Hy4.1 flash (看图)" />
+                        android:text="+ 混元 Hy4 flash (看图)" />
 
                     <com.google.android.material.chip.Chip
                         android:id="@+id/chipTplZhipuFlash"

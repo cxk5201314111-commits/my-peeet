@@ -4,7 +4,7 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
-import android.content.pm.PackageManager
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -12,6 +12,7 @@ import android.provider.Settings
 import android.view.LayoutInflater
 import android.view.View
 import android.widget.CompoundButton
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -57,12 +58,41 @@ class MainActivity : AppCompatActivity() {
     private val requestNotificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        AppLogger.i("MainActivity", "Notification permission result: granted=$granted")
+        refreshPermissionLights()
         if (!granted) {
-            Toast.makeText(this, "未开启通知权限，桌宠仍可正常运行（建议开启以免后台被回收）", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "未开启通知权限，建议开启以保持桌宠和截屏监听在后台持续存活", Toast.LENGTH_LONG).show()
         }
         if (pendingSummonAfterNotificationPermission) {
             pendingSummonAfterNotificationPermission = false
             startPetForegroundService()
+        }
+    }
+
+    private val requestMediaPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        val state = PermissionHelper.getMediaPermissionState(this)
+        AppLogger.i("MainActivity", "Media permission result: state=$state")
+        refreshPermissionLights()
+        when (state) {
+            MediaPermissionState.FULL_GRANTED -> {
+                Toast.makeText(this, "已获得全部照片读取权限，截屏自动搜题已就绪 ✨", Toast.LENGTH_SHORT).show()
+            }
+            MediaPermissionState.PARTIAL_GRANTED -> {
+                Toast.makeText(
+                    this,
+                    "当前仅选择了「部分允许」，无法自动监听新截屏，请点「去修改」改为「全部允许」",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            MediaPermissionState.DENIED -> {
+                Toast.makeText(
+                    this,
+                    "未授予照片读取权限，若已拒绝多次请前往应用权限设置手动开启",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
 
@@ -191,36 +221,33 @@ class MainActivity : AppCompatActivity() {
             startActivity(intent)
         }
 
-        ui.btnGrantAccessibilityPerm.setOnClickListener {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                Toast.makeText(
-                    this,
-                    "当前系统低于 Android 11，请直接在 AI 对话窗使用「选图」按钮",
-                    Toast.LENGTH_LONG
-                ).show()
-                return@setOnClickListener
-            }
-            Toast.makeText(
-                this,
-                "请在「已下载的应用」中开启「星宠桌宠截屏助手」（Android 13+ 开关变灰请先在应用信息里允许受限制的设置）",
-                Toast.LENGTH_LONG
-            ).show()
-            try {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            } catch (_: Exception) {
-                Toast.makeText(this, "无法直接跳转，请手动进入系统设置 → 无障碍", Toast.LENGTH_SHORT).show()
+        ui.btnGrantMediaPerm.setOnClickListener {
+            handleRequestMediaPermission()
+        }
+
+        ui.btnGrantNotificationPerm.setOnClickListener {
+            handleRequestNotificationPermission()
+        }
+
+        // Screenshot auto-solve switch & mode
+        ui.switchScreenshotAutoSolve.setOnCheckedChangeListener { _, _ ->
+            if (!suppressAppearanceListeners) {
+                saveAppearanceFromConsoleUi()
+                if (ui.switchScreenshotAutoSolve.isChecked &&
+                    !PermissionHelper.hasFullMediaPermission(this)
+                ) {
+                    Toast.makeText(
+                        this,
+                        "已开启截屏自动搜题，请确保上方「相册/照片读取权限」已全部允许",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
 
-        ui.btnOpenAppDetailsHint.setOnClickListener {
-            try {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:$packageName")
-                    )
-                )
-            } catch (_: Exception) {
+        ui.rgScreenshotMode.setOnCheckedChangeListener { _, _ ->
+            if (!suppressAppearanceListeners) {
+                saveAppearanceFromConsoleUi()
             }
         }
 
@@ -264,6 +291,11 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "剪贴板快译与截屏解题提示词已保存", Toast.LENGTH_SHORT).show()
         }
 
+        // Runtime & crash log viewer
+        ui.btnViewRuntimeLogs.setOnClickListener {
+            showRuntimeLogsDialog()
+        }
+
         refreshAppearanceUiFromRepo()
         refreshPermissionLights()
         refreshGestureSummary()
@@ -273,6 +305,13 @@ class MainActivity : AppCompatActivity() {
         val ui = binding.tabConsole
         val cfg = PetRepository.loadAppearanceConfig(this)
         suppressAppearanceListeners = true
+
+        ui.switchScreenshotAutoSolve.isChecked = cfg.screenshotAutoSolveEnabled
+        if (cfg.screenshotMode == ScreenshotMode.FULL_SCREEN) {
+            ui.rbScreenshotFull.isChecked = true
+        } else {
+            ui.rbScreenshotCrop.isChecked = true
+        }
 
         ui.seekPetScale.progress = (cfg.petScalePercent - 30).coerceIn(0, 170)
         ui.tvScaleValue.text = "${cfg.petScalePercent}%"
@@ -335,6 +374,12 @@ class MainActivity : AppCompatActivity() {
         ui.seekLowBatteryThreshold.visibility = if (lowBatEnabled) View.VISIBLE else View.GONE
         ui.tvLowBatteryValue.text = "电量低于 $lowBatThreshold% 时提醒充电（同一周期不刷屏）"
 
+        val selectedMode = if (ui.rbScreenshotFull.isChecked) {
+            ScreenshotMode.FULL_SCREEN
+        } else {
+            ScreenshotMode.CROP_REGION
+        }
+
         val current = PetRepository.loadAppearanceConfig(this)
         val updated = current.copy(
             petScalePercent = scalePct,
@@ -348,6 +393,8 @@ class MainActivity : AppCompatActivity() {
             autoHideLandscape = ui.switchAutoHideLandscape.isChecked,
             lowBatteryAlertEnabled = lowBatEnabled,
             lowBatteryThreshold = lowBatThreshold,
+            screenshotAutoSolveEnabled = ui.switchScreenshotAutoSolve.isChecked,
+            screenshotMode = selectedMode,
             clipboardPrompt = ui.etClipboardPrompt.text?.toString().orEmpty().trim()
                 .ifBlank { PetRepository.DEFAULT_CLIPBOARD_PROMPT },
             solvePrompt = ui.etSolvePrompt.text?.toString().orEmpty().trim()
@@ -358,31 +405,172 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshPermissionLights() {
         val ui = binding.tabConsole
-        val overlayOk = Settings.canDrawOverlays(this)
+        val overlayOk = PermissionHelper.hasOverlayPermission(this)
         ui.dotOverlayPerm.setBackgroundResource(
             if (overlayOk) R.drawable.bg_status_dot_on else R.drawable.bg_status_dot_off
         )
-        ui.tvOverlayPermStatus.text = if (overlayOk) "已开启 · 可正常召唤悬浮星宠" else "未开启 · 点击右侧前往授权"
+        ui.tvOverlayPermStatus.text = if (overlayOk) "已开启 · 可正常召唤桌宠与悬浮框选层" else "未开启 · 点击右侧前往授权"
         ui.btnGrantOverlayPerm.text = if (overlayOk) "已开启" else "去开启"
 
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            ui.dotAccessibilityPerm.setBackgroundResource(R.drawable.bg_status_dot_off)
-            ui.tvAccessibilityPermStatus.text = "系统低于 Android 11，请改用 AI 对话窗内的「选图」"
-            ui.btnGrantAccessibilityPerm.text = "说明"
-            ui.btnOpenAppDetailsHint.visibility = View.GONE
-        } else {
-            val accOk = PetAccessibilityService.isServiceEnabled(this)
-            ui.dotAccessibilityPerm.setBackgroundResource(
-                if (accOk) R.drawable.bg_status_dot_on else R.drawable.bg_status_dot_off
-            )
-            ui.tvAccessibilityPermStatus.text = if (accOk) {
-                "已开启 · 支持免弹窗截屏框选解题"
-            } else {
-                "未开启 · 开启后可一键截屏框选解题"
+        val mediaState = PermissionHelper.getMediaPermissionState(this)
+        when (mediaState) {
+            MediaPermissionState.FULL_GRANTED -> {
+                ui.dotMediaPerm.setBackgroundResource(R.drawable.bg_status_dot_on)
+                ui.tvMediaPermStatus.text = "已全部允许 · 可自动监听系统截屏弹出「搜一下」"
+                ui.btnGrantMediaPerm.text = "已开启"
+                ui.tvMediaPermTip.visibility = View.GONE
             }
-            ui.btnGrantAccessibilityPerm.text = if (accOk) "已开启" else "去开启"
-            ui.btnOpenAppDetailsHint.visibility = if (accOk) View.GONE else View.VISIBLE
+            MediaPermissionState.PARTIAL_GRANTED -> {
+                ui.dotMediaPerm.setBackgroundResource(R.drawable.bg_status_dot_off)
+                ui.tvMediaPermStatus.text = "仅部分允许 · 无法监听新截屏，请改为「全部允许」"
+                ui.btnGrantMediaPerm.text = "去修改"
+                ui.tvMediaPermTip.visibility = View.VISIBLE
+            }
+            MediaPermissionState.DENIED -> {
+                ui.dotMediaPerm.setBackgroundResource(R.drawable.bg_status_dot_off)
+                ui.tvMediaPermStatus.text = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    "未开启 · 监听系统截屏需要（Android 14+ 请选「全部允许」）"
+                } else {
+                    "未开启 · 监听系统截屏自动搜题需要"
+                }
+                ui.btnGrantMediaPerm.text = "去开启"
+                ui.tvMediaPermTip.visibility =
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) View.VISIBLE else View.GONE
+            }
         }
+
+        val notifOk = PermissionHelper.hasNotificationPermission(this)
+        ui.dotNotificationPerm.setBackgroundResource(
+            if (notifOk) R.drawable.bg_status_dot_on else R.drawable.bg_status_dot_off
+        )
+        ui.tvNotificationPermStatus.text = if (notifOk) {
+            "已开启 · 静默常驻保活通知正常运行"
+        } else {
+            "未开启 · 建议开启以保持桌宠和截屏监听在后台存活"
+        }
+        ui.btnGrantNotificationPerm.text = if (notifOk) "已开启" else "去开启"
+    }
+
+    private fun handleRequestMediaPermission() {
+        val state = PermissionHelper.getMediaPermissionState(this)
+        val perm = PermissionHelper.requiredMediaPermission()
+        when (state) {
+            MediaPermissionState.FULL_GRANTED -> {
+                Toast.makeText(this, "相册/照片读取权限已全部开启 ✨", Toast.LENGTH_SHORT).show()
+            }
+            MediaPermissionState.PARTIAL_GRANTED -> {
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("请改为「全部允许」")
+                    .setMessage(
+                        "检测到您当前选择了「仅允许访问部分照片」。\n\n" +
+                            "在部分允许模式下，系统不会向星宠开放后续新生成的截屏文件。请将「照片和视频」权限修改为「全部允许」。"
+                    )
+                    .setPositiveButton("去系统权限设置") { _, _ -> openAppDetailsSettings() }
+                    .setNeutralButton("重新弹窗选择") { _, _ ->
+                        requestMediaPermissionLauncher.launch(perm)
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+            MediaPermissionState.DENIED -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    MaterialAlertDialogBuilder(this)
+                        .setTitle("授予照片读取权限")
+                        .setMessage(
+                            "星宠通过监听系统相册中的新增截屏来触发「搜一下」小气泡，完全不依赖无障碍权限。\n\n" +
+                                "Android 14 及以上系统请在接下来的弹窗中选择「全部允许」（或「始终全部允许」），否则无法监听新截屏。"
+                        )
+                        .setPositiveButton("去授权") { _, _ ->
+                            requestMediaPermissionLauncher.launch(perm)
+                        }
+                        .setNeutralButton("去系统设置") { _, _ -> openAppDetailsSettings() }
+                        .setNegativeButton("暂不开启", null)
+                        .show()
+                } else {
+                    requestMediaPermissionLauncher.launch(perm)
+                }
+            }
+        }
+    }
+
+    private fun handleRequestNotificationPermission() {
+        if (PermissionHelper.hasNotificationPermission(this)) {
+            Toast.makeText(this, "通知权限已开启 ✨", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) {
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("开启通知权限以稳定保活")
+                    .setMessage(
+                        "开启通知权限后，星宠会在通知栏显示一条静默、低优先级、不可划掉的常驻运行通知，能显著降低国产系统在后台清理桌宠和截屏监听的概率。"
+                    )
+                    .setPositiveButton("去授权") { _, _ ->
+                        requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                    .setNeutralButton("去系统通知设置") { _, _ -> openAppNotificationSettings() }
+                    .setNegativeButton("取消", null)
+                    .show()
+            } else {
+                requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        } else {
+            openAppNotificationSettings()
+        }
+    }
+
+    private fun openAppDetailsSettings() {
+        try {
+            startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        } catch (_: Exception) {
+            Toast.makeText(this, "无法直接跳转，请手动在系统设置 → 应用管理中找到星宠桌宠", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun openAppNotificationSettings() {
+        try {
+            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            openAppDetailsSettings()
+        }
+    }
+
+    private fun showRuntimeLogsDialog() {
+        val rawLogs = AppLogger.readLogs(this).ifBlank { "暂无运行或崩溃日志记录。" }
+        val scrollView = ScrollView(this).apply {
+            val pad = (16 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad / 2, pad, pad / 2)
+        }
+        val tvLogs = TextView(this).apply {
+            text = rawLogs
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }
+        scrollView.addView(tvLogs)
+        scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("运行与崩溃日志")
+            .setView(scrollView)
+            .setPositiveButton("复制日志") { _, _ ->
+                copyToClipboard("starpet_logs", rawLogs)
+                Toast.makeText(this, "已复制全部日志到剪贴板", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("清空日志") { _, _ ->
+                AppLogger.clearLogs(this)
+                Toast.makeText(this, "日志已清空", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("关闭", null)
+            .show()
     }
 
     private fun refreshGestureSummary() {
@@ -406,16 +594,12 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                pendingSummonAfterNotificationPermission = true
-                requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                return
-            }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !PermissionHelper.hasNotificationPermission(this)
+        ) {
+            pendingSummonAfterNotificationPermission = true
+            requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
         }
 
         startPetForegroundService()

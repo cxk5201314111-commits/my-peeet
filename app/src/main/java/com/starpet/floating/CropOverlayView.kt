@@ -33,6 +33,7 @@ class CropOverlayView @JvmOverloads constructor(
     private val imageBounds = RectF()
     private val cropRect = RectF()
     private var initialized = false
+    private var hasSelection = false
 
     private var dragMode = DragMode.NONE
     private var lastX = 0f
@@ -77,10 +78,22 @@ class CropOverlayView @JvmOverloads constructor(
                 bounds.bottom - padY
             )
             initialized = true
-        } else {
+            hasSelection = true
+        } else if (hasSelection) {
             clampCropRect()
         }
         invalidate()
+    }
+
+    fun clearSelection() {
+        hasSelection = false
+        dragMode = DragMode.NONE
+        cropRect.setEmpty()
+        invalidate()
+    }
+
+    fun hasValidSelection(): Boolean {
+        return initialized && hasSelection && cropRect.width() >= 12f && cropRect.height() >= 12f
     }
 
     /**
@@ -99,7 +112,11 @@ class CropOverlayView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (!initialized || cropRect.isEmpty) return
+        if (!initialized) return
+        if (!hasSelection || cropRect.isEmpty) {
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), scrimPaint)
+            return
+        }
 
         // Draw 4 outer scrim rectangles around the crop area
         canvas.drawRect(0f, 0f, width.toFloat(), cropRect.top, scrimPaint)
@@ -144,7 +161,7 @@ class CropOverlayView @JvmOverloads constructor(
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                dragMode = detectDragMode(event.x, event.y)
+                dragMode = if (!hasSelection) DragMode.NEW_RECT else detectDragMode(event.x, event.y)
                 lastX = x
                 lastY = y
                 if (dragMode == DragMode.NEW_RECT) {
@@ -200,6 +217,7 @@ class CropOverlayView @JvmOverloads constructor(
                         val b = max(anchorY, y)
                         if (r - l >= 12f * density && b - t >= 12f * density) {
                             cropRect.set(l, t, r, b)
+                            hasSelection = true
                         }
                     }
                     DragMode.NONE -> Unit
@@ -211,7 +229,7 @@ class CropOverlayView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (dragMode == DragMode.NEW_RECT) {
+                if (dragMode == DragMode.NEW_RECT && hasSelection) {
                     clampCropRect()
                     invalidate()
                 }
